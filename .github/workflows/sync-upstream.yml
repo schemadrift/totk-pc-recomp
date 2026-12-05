@@ -5,6 +5,12 @@ on:
     # Daily 06:00 UTC
     - cron: "0 6 * * *"
   workflow_dispatch:
+  # Self-test when this workflow file changes on the default branch.
+  push:
+    branches:
+      - main
+    paths:
+      - ".github/workflows/sync-upstream.yml"
 
 permissions:
   contents: write
@@ -54,19 +60,29 @@ jobs:
             exit 0
           fi
 
-          if ! git merge-base --is-ancestor "$FORK_TIP" "$UPSTREAM_TIP"; then
-            echo "::error::Cannot fast-forward ${DEFAULT_BRANCH}: the fork has commits that are not in upstream."
-            echo "Refusing to force-push over divergent local commits."
-            echo
+          # Fork is strictly ahead of upstream: nothing to pull; keep local commits.
+          if git merge-base --is-ancestor "$UPSTREAM_TIP" "$FORK_TIP"; then
+            echo "Fork ${DEFAULT_BRANCH} is ahead of upstream; no upstream commits to fast-forward."
             echo "Commits on the fork that are not in upstream:"
-            git log --oneline "${UPSTREAM_TIP}..${FORK_TIP}" || true
-            echo
-            echo "Commits on upstream that are not in the fork:"
-            git log --oneline "${FORK_TIP}..${UPSTREAM_TIP}" || true
-            exit 1
+            git log --oneline "${UPSTREAM_TIP}..${FORK_TIP}"
+            exit 0
           fi
 
-          echo "Fast-forwarding origin/${DEFAULT_BRANCH} to upstream/${DEFAULT_BRANCH}..."
-          git merge --ff-only "upstream/${DEFAULT_BRANCH}"
-          git push origin "HEAD:${DEFAULT_BRANCH}"
-          echo "Synced successfully to ${UPSTREAM_TIP}."
+          # Fork is behind: fast-forward only when every fork commit is in upstream.
+          if git merge-base --is-ancestor "$FORK_TIP" "$UPSTREAM_TIP"; then
+            echo "Fast-forwarding origin/${DEFAULT_BRANCH} to upstream/${DEFAULT_BRANCH}..."
+            git merge --ff-only "upstream/${DEFAULT_BRANCH}"
+            git push origin "HEAD:${DEFAULT_BRANCH}"
+            echo "Synced successfully to ${UPSTREAM_TIP}."
+            exit 0
+          fi
+
+          echo "::error::Cannot fast-forward ${DEFAULT_BRANCH}: histories have diverged."
+          echo "Refusing to force-push over divergent local commits."
+          echo
+          echo "Commits on the fork that are not in upstream:"
+          git log --oneline "${UPSTREAM_TIP}..${FORK_TIP}" || true
+          echo
+          echo "Commits on upstream that are not in the fork:"
+          git log --oneline "${FORK_TIP}..${UPSTREAM_TIP}" || true
+          exit 1
