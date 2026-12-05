@@ -1,0 +1,72 @@
+name: Sync upstream
+
+on:
+  schedule:
+    # Daily 06:00 UTC
+    - cron: "0 6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout fork default branch
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: ${{ github.event.repository.default_branch }}
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Fast-forward to upstream default branch
+        env:
+          UPSTREAM_REPO: valentderah/totk-pc-recomp
+        run: |
+          set -euo pipefail
+
+          DEFAULT_BRANCH="${{ github.event.repository.default_branch }}"
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git remote add upstream "https://github.com/${UPSTREAM_REPO}.git"
+          git fetch --no-tags origin "$DEFAULT_BRANCH"
+          git fetch --no-tags upstream "$DEFAULT_BRANCH"
+
+          git checkout "$DEFAULT_BRANCH"
+          git reset --hard "origin/${DEFAULT_BRANCH}"
+
+          FORK_TIP="$(git rev-parse HEAD)"
+          UPSTREAM_TIP="$(git rev-parse "upstream/${DEFAULT_BRANCH}")"
+
+          echo "Fork tip:     ${FORK_TIP}"
+          echo "Upstream tip: ${UPSTREAM_TIP}"
+          echo "Upstream:     ${UPSTREAM_REPO}@${DEFAULT_BRANCH}"
+
+          if [ "$FORK_TIP" = "$UPSTREAM_TIP" ]; then
+            echo "Already up to date with upstream."
+            exit 0
+          fi
+
+          if ! git merge-base --is-ancestor "$FORK_TIP" "$UPSTREAM_TIP"; then
+            echo "::error::Cannot fast-forward ${DEFAULT_BRANCH}: the fork has commits that are not in upstream."
+            echo "Refusing to force-push over divergent local commits."
+            echo
+            echo "Commits on the fork that are not in upstream:"
+            git log --oneline "${UPSTREAM_TIP}..${FORK_TIP}" || true
+            echo
+            echo "Commits on upstream that are not in the fork:"
+            git log --oneline "${FORK_TIP}..${UPSTREAM_TIP}" || true
+            exit 1
+          fi
+
+          echo "Fast-forwarding origin/${DEFAULT_BRANCH} to upstream/${DEFAULT_BRANCH}..."
+          git merge --ff-only "upstream/${DEFAULT_BRANCH}"
+          git push origin "HEAD:${DEFAULT_BRANCH}"
+          echo "Synced successfully to ${UPSTREAM_TIP}."
