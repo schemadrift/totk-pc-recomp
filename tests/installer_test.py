@@ -3,14 +3,17 @@ with a newer release, totk.ini and the event stream. No game files, no tools; st
 
 Run: python tests/installer_test.py
 """
+import hashlib
 import http.client
 import io
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from types import SimpleNamespace
@@ -40,6 +43,9 @@ class Fake(runner.Step):
     def current(self, ctx, record):
         p = self.out(ctx)
         return p.is_file() and p.read_text() == ctx.keys[self.id]
+
+    def unconfirmed(self, ctx, record):
+        return self.id in ctx.options.unconfirmed
 
     def verify(self, ctx, record):
         ctx.options.verified.append(self.id)
@@ -79,13 +85,13 @@ class Bed:
         self.dest, self.temp = base / 'dest', base / 'temp'
         self.temp.mkdir()
 
-    def run(self, release='1.0', inputs=None, fail=None, verify_ok=None, verify=False):
+    def run(self, release='1.0', inputs=None, fail=None, verify_ok=None, verify=False, unconfirmed=()):
         layout = Layout(root=Path('.'), dev=True, release=release, python=Path('python'), tools=Path('tools'),
                         recomp=Path('recomp'), llvm=Path('llvm'),
                         deps=Path('deps'), runtime=Path('rt'), runtime_lib=Path('lib'), ninja=Path('ninja'),
                         hactool=Path('hactool'), xlate=Path('xlate'))
         options = SimpleNamespace(inputs=inputs or {}, fail=dict(fail or {}), verify_ok=verify_ok or {}, ran=[],
-                                  verified=[], forced=[])
+                                  verified=[], forced=[], unconfirmed=set(unconfirmed))
         out = io.StringIO()
         ctx = runner.Context(layout, self.dest, self.temp, Reporter(out=out), options, state=state.load(self.dest),
                              verify=verify)
@@ -189,6 +195,17 @@ class RunnerTest(unittest.TestCase):
         self.bed.run()
         r = self.bed.run(verify=True)
         self.assertEqual(r.verified, ['extract', 'compile', 'prepare'])
+
+    def test_unconfirmed_output_gets_the_full_check_in_the_same_release(self):
+        self.bed.run()
+        r = self.bed.run(unconfirmed={'extract'})
+        self.assertEqual((r.ran, r.verified), (['check', 'cleanup'], ['extract']))
+
+    def test_unconfirmed_output_that_fails_the_full_check_runs_again(self):
+        self.bed.run()
+        r = self.bed.run(unconfirmed={'extract'}, verify_ok={'extract': False})
+        self.assertEqual(r.ran, ['check', 'extract', 'cleanup'])
+        self.assertEqual(r.forced, ['extract'])
 
     def test_state_errors(self):
         self.bed.dest.mkdir()
@@ -333,6 +350,112 @@ class RenamedVersionTest(unittest.TestCase):
         steps.migrate_state(self.ctx)
         self.assertEqual(self.ctx.state['version'], '1.4.3')
         self.assertEqual(self.ctx.state['steps']['extract']['key'], 'recorded by 0.2.8')
+
+    def test_real_1_1_1_keeps_its_name(self):
+        """An install whose main is not the 1.1.0 one is the real 1.1.1 update (0x30000)."""
+        (self.ctx.dest / 'exefs').mkdir()
+        (self.ctx.dest / 'exefs' / 'main').write_bytes(b'not the 1.1.0 main')
+        steps.migrate_state(self.ctx)
+        self.assertEqual(steps.game_version(self.ctx), '1.1.1')
+        self.assertEqual(steps.version_tag(steps.game_version(self.ctx)), 'v111')
+        self.assertEqual(steps.expected_update(self.ctx)['version'], 0x30000)
+        self.assertTrue(self.ctx.layout.patches(steps.game_version(self.ctx)).is_file())
+        self.assertEqual(self.ctx.state['steps']['extract']['key'], 'recorded by 0.2.8')
+
+
+class ExtractCacheTest(unittest.TestCase):
+    """An extraction copied to another OS stays (#1625): the key ignores CRLF in the expected file, and a RomFS whose
+    timestamp changed in the copy is kept after the full hash instead of extracted again."""
+
+    EXPECTED = b'{\n  "1.4.3": {\n    "romfs": {}\n  }\n}\n'
+    IMAGE = b'synthetic romfs image'
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        base = Path(tmp.name)
+        tools, self.dest = base / 'tools', base / 'dest'
+        (tools / 'data').mkdir(parents=True)
+        self.expected_file = tools / 'data' / 'expected-v1.4.3.json'
+        self.expected_file.write_bytes(self.EXPECTED)
+        layout = Layout(root=base, dev=True, release='9.9', python=Path('python'), tools=tools, recomp=Path('recomp'),
+                        llvm=Path('llvm'), deps=Path('deps'), runtime=Path('rt'), runtime_lib=Path('lib'),
+                        ninja=Path('ninja'), hactool=Path('hactool'), xlate=Path('xlate'))
+        self.image = self.dest / 'romfs' / 'romfs.bin'
+        self.image.parent.mkdir(parents=True)
+        self.image.write_bytes(self.IMAGE)
+        st = self.image.stat()
+        self.record = {'key': 'k', 'release': '9.9', 'romfs_size': st.st_size, 'romfs_mtime_ns': st.st_mtime_ns}
+        state = {'format': 1, 'release': '9.9', 'version': '1.4.3', 'inputs': {}, 'steps': {'extract': self.record}}
+        self.ctx = runner.Context(layout, self.dest, base, Reporter(out=io.StringIO()), SimpleNamespace(), state=state)
+        expected = {'romfs': {'size': len(self.IMAGE), 'sha256': hashlib.sha256(self.IMAGE).hexdigest()}}
+        self.enterContext(mock.patch.object(steps, 'expected_update', return_value=expected))
+        self.enterContext(mock.patch.object(steps.extract, 'exefs_problems', return_value=[]))
+        self.enterContext(mock.patch.object(steps.extract, 'romfs_verified', return_value=True))
+
+    def write_crlf(self):
+        self.expected_file.write_bytes(self.EXPECTED.replace(b'\n', b'\r\n'))
+
+    def test_lf_key_is_the_key_before_the_fix(self):
+        self.assertEqual(steps.Extract().key(self.ctx), steps.fingerprint('extract-1', self.expected_file))
+
+    def test_crlf_expected_file_gives_the_lf_key(self):
+        lf = steps.Extract().key(self.ctx)
+        self.write_crlf()
+        self.assertEqual(steps.Extract().key(self.ctx), lf)
+        self.assertNotEqual(steps.Extract().legacy_key(self.ctx), lf)
+
+    def test_key_recorded_from_a_crlf_copy_is_migrated(self):
+        self.write_crlf()
+        self.record['key'] = steps.Extract().legacy_key(self.ctx)
+        steps.migrate_state(self.ctx)
+        self.assertEqual(self.record['key'], steps.Extract().key(self.ctx))
+
+    def test_other_recorded_keys_are_untouched(self):
+        self.write_crlf()
+        steps.migrate_state(self.ctx)
+        self.assertEqual(self.record['key'], 'k')
+
+    def test_key_of_an_install_without_a_recorded_version_is_migrated(self):
+        # installs made before 1.4.3 record no version and are 1.2.1
+        (self.expected_file.parent / 'expected-v1.2.1.json').write_bytes(self.EXPECTED.replace(b'\n', b'\r\n'))
+        del self.ctx.state['version']
+        self.record['key'] = steps.Extract().legacy_key(self.ctx)
+        steps.migrate_state(self.ctx)
+        self.assertEqual(self.record['key'], steps.Extract().key(self.ctx))
+        self.assertNotEqual(self.record['key'], steps.Extract().legacy_key(self.ctx))
+
+    def test_missing_romfs_image_is_unconfirmed_and_fails_the_full_hash(self):
+        self.image.unlink()
+        step = steps.Extract()
+        self.assertTrue(step.unconfirmed(self.ctx, self.record))
+        with self.assertRaises(OSError):
+            step.verify(self.ctx, self.record)
+
+    def set_mtime(self, mtime_ns):        os.utime(self.image, ns=(mtime_ns, mtime_ns))
+
+    def test_copied_romfs_with_another_timestamp_is_kept_after_the_full_hash(self):
+        moved = self.record['romfs_mtime_ns'] - 3_899_545   # #1625: the copy lost the sub-10 ms part
+        self.set_mtime(moved)
+        step = steps.Extract()
+        self.assertTrue(step.current(self.ctx, self.record))
+        self.assertTrue(step.unconfirmed(self.ctx, self.record))
+        self.assertTrue(step.verify(self.ctx, self.record))
+        self.assertEqual(self.record['romfs_mtime_ns'], self.image.stat().st_mtime_ns)
+        self.assertFalse(step.unconfirmed(self.ctx, self.record))   # the next run takes the cheap check
+
+    def test_changed_romfs_of_the_same_size_fails_the_full_hash(self):
+        old = self.record['romfs_mtime_ns']
+        self.image.write_bytes(self.IMAGE[::-1])
+        self.set_mtime(old + 1_000_000_000)
+        step = steps.Extract()
+        self.assertTrue(step.unconfirmed(self.ctx, self.record))
+        self.assertFalse(step.verify(self.ctx, self.record))
+        self.assertEqual(self.record['romfs_mtime_ns'], old)
+
+    def test_romfs_of_another_size_runs_again(self):
+        self.image.write_bytes(self.IMAGE + b'!')
+        self.assertFalse(steps.Extract().current(self.ctx, self.record))
 
 
 class LiftKeyTest(unittest.TestCase):
@@ -582,10 +705,43 @@ class LiftRunTest(unittest.TestCase):
         self.assertIn('unsupported', steps.plugins_status(self.ctx).read_text())
         self.assertNotIn('warn.plugins_skipped', self.ctx.reporter.out.getvalue())
 
+    def plugin_crash(self, failures):
+        self.plugin_setup('plugin')
+        run = steps.run_tool
+        attempts = []
+
+        def crash(ctx, step, script, args, *rest):
+            if script.name == 'build_game.py':
+                attempts.append((step, args))
+                if len(attempts) <= failures:
+                    log = ctx.temp / f'{step}-build_game.log'
+                    log.write_text('clang-23: error: clang frontend command failed due to signal (use -v to see invocation)\n')
+                    return 1, log
+            return run(ctx, step, script, args, *rest)
+
+        with mock.patch.object(steps, 'run_tool', crash):
+            steps.Lift().run(self.ctx)
+        return attempts
+
+    def test_plugin_compile_recovers_from_one_clang_crash(self):
+        attempts = self.plugin_crash(1)
+        self.assertEqual(len(attempts), 2)
+        self.assertNotEqual(attempts[0][0], attempts[1][0])  # keep the first log
+        self.assertEqual(attempts[0][1], attempts[1][1])
+        self.assertIn('--plugins', self.calls[-2][1])
+        self.assertTrue(steps.plugins_status(self.ctx).is_file())
+        self.assertNotIn('warn.plugins_skipped', self.ctx.reporter.out.getvalue())
+
+    def test_repeated_clang_crash_still_skips_plugins(self):
+        self.assertEqual(len(self.plugin_crash(3)), 2)
+        self.assertNotIn('--plugins', self.calls[-2][1])
+        self.assertIn('warn.plugins_skipped', self.ctx.reporter.out.getvalue())
+
     def test_failed_plugin_build_warns(self):
         self.plugin_setup('plugin')
         self.fail = {'build_game.py'}
         steps.Lift().run(self.ctx)
+        self.assertEqual([n for n, _ in self.calls].count('build_game.py'), 1)
         self.assertNotIn('--plugins', self.calls[-2][1])
         self.assertFalse(steps.plugins_status(self.ctx).is_file())
         self.assertIn('warn.plugins_skipped', self.ctx.reporter.out.getvalue())
@@ -700,6 +856,91 @@ class IniTest(unittest.TestCase):
         out = ini.set_language(self.EXAMPLE, 'zh-CN')
         self.assertEqual(ini.get_language(out), 'zh-Hans')
         self.assertEqual(ini.get_language(ini.set_language(out, 'zh-TW')), 'zh-Hant')
+
+    def test_language_edits_keep_line_endings_and_bom(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'totk.ini'
+            for ending in (b'\n', b'\r\n', b'\r'):
+                with self.subTest(ending=ending):
+                    original = b'\xef\xbb\xbflang = ja' + ending + b'# keep\r\nvolume = 30\n; no newline'
+                    path.write_bytes(original)
+                    ini.write(folder, 'de')
+                    self.assertEqual(path.read_bytes(), original.replace(b'ja', b'de'))
+                    ini.write(folder, 'auto')
+                    self.assertEqual(path.read_bytes(), original.replace(b'lang = ja' + ending, b''))
+
+    def test_a_file_that_is_not_utf8_keeps_its_bytes(self):
+        # An editor that saves as ANSI: cp1252 'ó' and 'ñ' are not valid UTF-8
+        original = '; comentario con acentuación\r\nlang = es\r\nmods_dir = D:\\Juegos\\Añadidos\r\n'.encode('cp1252')
+        with self.assertRaises(UnicodeDecodeError):
+            original.decode('utf-8')
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'totk.ini'
+            path.write_bytes(original)
+            self.assertEqual(ini.read_language(folder, automatic=True), 'es')
+            self.assertEqual(ini.installed_language(folder, {'lang': 'ja'}), 'es')
+            ini.write(folder, 'es')
+            self.assertEqual(path.read_bytes(), original)
+            ini.write(folder, 'de')
+            self.assertEqual(path.read_bytes(), original.replace(b'lang = es', b'lang = de'))
+            ini.write(folder, 'auto')
+            self.assertEqual(path.read_bytes(), original.replace(b'lang = es\r\n', b''))
+
+    def test_a_utf16_file_becomes_utf8(self):
+        text = '; Ключ\r\nlang = es\r\nvsync = 0\r\n'
+        for encoding, lang in (('utf-16-le', 'es'), ('utf-16-le', 'de'), ('utf-16-be', 'de'), ('utf-16-le', 'auto')):
+            with self.subTest(encoding=encoding, lang=lang), tempfile.TemporaryDirectory() as folder:
+                path = Path(folder) / 'totk.ini'
+                path.write_bytes(('\ufeff' + text).encode(encoding))
+                self.assertEqual(ini.read_language(folder, automatic=True), 'es')
+                ini.write(folder, lang)
+                want = text.replace('lang = es\r\n', '' if lang == 'auto' else f'lang = {lang}\r\n')
+                self.assertEqual(path.read_bytes(), want.encode('utf-8'))
+
+    def test_language_insertions_and_unterminated_lines(self):
+        self.assertEqual(ini.set_language('[language]\r\n# lang = ja\rvolume = 25', 'de'),
+                         '[language]\r\nlang = de\rvolume = 25')
+        self.assertEqual(ini.set_language('volume = 25\r\n[language]', 'de'),
+                         'volume = 25\r\n[language]\r\nlang = de\r\n')
+        self.assertEqual(ini.set_language('volume = 25\rmotion = 0', 'de'),
+                         'volume = 25\rmotion = 0\r\r[language]\rlang = de\r')
+        self.assertEqual(ini.set_language('lang = ja', 'de'), 'lang = de')
+        self.assertEqual(ini.set_language('lang = ja\r\nTOTK_LANG = de\r# keep', 'auto'), '# keep')
+
+    def test_unchanged_language_does_not_replace_the_file(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'totk.ini'
+            original = b'\xef\xbb\xbf[language]\r\nTOTK_LANG = "ja"\r\n# keep'
+            path.write_bytes(original)
+            with mock.patch.object(ini.os, 'replace') as replace:
+                ini.write(folder, 'ja')
+                replace.assert_not_called()
+            self.assertEqual(path.read_bytes(), original)
+
+    @unittest.skipUnless(os.name == 'posix', 'POSIX file permissions')
+    def test_language_write_keeps_existing_permissions(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'totk.ini'
+            path.write_bytes(b'lang = ja\n')
+            path.chmod(0o640)
+            ini.write(folder, 'de')
+            self.assertEqual(path.stat().st_mode & 0o777, 0o640)
+
+    def test_language_update_preserves_unrelated_temp_and_cleans_up_failure(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'totk.ini'
+            other = path.with_name('totk.ini.tmp')
+            path.write_bytes(b'lang = ja\n')
+            other.write_bytes(b'other work')
+            with mock.patch.object(ini.os, 'replace', side_effect=PermissionError):
+                with self.assertRaises(PermissionError):
+                    ini.write(folder, 'fr')
+            self.assertEqual(path.read_bytes(), b'lang = ja\n')
+            self.assertEqual(other.read_bytes(), b'other work')
+            self.assertEqual(set(path.parent.iterdir()), {path, other})
+            ini.write(folder, 'fr')
+            self.assertEqual(other.read_bytes(), b'other work')
+            self.assertEqual(path.read_bytes(), b'lang = fr\n')
 
     def test_write_keeps_user_lines(self):
         with tempfile.TemporaryDirectory() as d:
@@ -853,6 +1094,63 @@ class CleanupTest(unittest.TestCase):
     def test_intact_romfs_passes(self):
         self.assertEqual(self.run_cleanup(), 'ok')
 
+    def test_update_preserves_language_changed_after_install(self):
+        path = self.dest / 'totk.ini'
+        path.write_text('[language]\nlang = en-US\nTOTK_LANG = "de"\n', encoding='utf-8-sig')
+        self.ctx.mode = 'update'
+        self.ctx.options = SimpleNamespace(lang=None)
+        self.ctx.state['lang'] = 'en-US'
+        self.ctx.lang = steps.requested_lang(self.ctx)
+        self.assertEqual(self.run_cleanup(), 'ok')
+        self.assertEqual(ini.get_language(path.read_text(encoding='utf-8-sig')), 'de')
+        self.assertEqual(self.ctx.state['lang'], 'de')
+
+    def test_update_preserves_automatic_language(self):
+        path = self.dest / 'totk.ini'
+        path.write_text('[language]\n# lang = en-US\nlocale = fr-CA\n')
+        self.ctx.mode = 'update'
+        self.ctx.options = SimpleNamespace(lang=None)
+        self.ctx.state['lang'] = 'de'
+        self.ctx.lang = steps.requested_lang(self.ctx)
+        self.assertEqual(self.ctx.lang, 'auto')
+        self.assertEqual(self.run_cleanup(), 'ok')
+        self.assertIsNone(ini.get_language(path.read_text()))
+        self.assertIn('locale = fr-CA', path.read_text())
+        self.assertEqual(self.ctx.state['lang'], 'auto')
+        self.assertEqual(steps.requested_lang(self.ctx), 'auto')
+
+    def test_explicit_automatic_removes_all_language_overrides(self):
+        path = self.dest / 'totk.ini'
+        path.write_text('lang = de\n[language]\nTOTK_LANG = "ja"\nlocale = fr-CA\n')
+        self.ctx.mode = 'update'
+        self.ctx.options = SimpleNamespace(lang='auto')
+        self.ctx.state['lang'] = 'de'
+        self.ctx.lang = steps.requested_lang(self.ctx)
+        self.assertEqual(self.run_cleanup(), 'ok')
+        self.assertIsNone(ini.get_language(path.read_text()))
+        self.assertIn('locale = fr-CA', path.read_text())
+        self.ctx.options.lang = 'ko'
+        self.assertEqual(steps.requested_lang(self.ctx), 'ko')
+
+    def test_update_language_precedence(self):
+        self.ctx.mode = 'resume'
+        self.ctx.state['lang'] = 'fr'
+        self.ctx.options = SimpleNamespace(lang=None)
+        path = self.dest / 'totk.ini'
+        for content in (None, b'lang = unknown'):
+            if content is not None:
+                path.write_bytes(content)
+            self.assertEqual(steps.requested_lang(self.ctx), 'fr')
+        path.write_bytes(b'; \xff')   # saved as ANSI, without a language: the game reads it and picks its own
+        self.assertEqual(steps.requested_lang(self.ctx), 'auto')
+        path.write_text('lang = zh-TW')
+        self.assertEqual(steps.requested_lang(self.ctx), 'zh-Hant')
+        self.ctx.options.lang = 'ja'
+        self.assertEqual(steps.requested_lang(self.ctx), 'ja')
+        self.ctx.options.lang = None
+        self.ctx.mode = 'install'
+        self.assertIsNone(steps.requested_lang(self.ctx))
+
     def test_selected_language_overrides_the_last_duplicate(self):
         path = self.dest / 'totk.ini'
         path.write_text('lang = ru\n[language]\nTOTK_LANG = ja\n[display]\nfps_limit = 60\n')
@@ -934,6 +1232,86 @@ def fake_release(root, version='1.0+abc'):
     return layouts.release_layout(root)
 
 
+class KitCancellationTest(unittest.TestCase):
+    """Publication cancellation must not strand the installed tools under build-kit.old."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        self.setup, self.dest = root / 'setup', root / 'game'
+        self.setup.mkdir()
+        self.dest.mkdir()
+        (self.setup / 'VERSION').write_text('new release')
+        self.kit = self.dest / layouts.KIT
+        self.kit.mkdir()
+        (self.kit / 'VERSION').write_text('installed release')
+        (self.kit / 'old-only.txt').write_text('installed tools')
+        self.ctx = SimpleNamespace(layout=SimpleNamespace(root=self.setup), dest=self.dest,
+                                   reporter=Reporter(out=io.StringIO()))
+        uses = mock.patch.object(layouts, 'uses_kit', return_value=True)
+        items = mock.patch.object(layouts, 'KIT_ITEMS', ('VERSION',))
+        uses.start()
+        items.start()
+        self.addCleanup(uses.stop)
+        self.addCleanup(items.stop)
+
+    def test_interrupted_swap_restores_the_installed_kit_before_copying(self):
+        old = self.kit.with_name(layouts.KIT + '.old')
+        self.kit.rename(old)
+        with mock.patch.object(steps.shutil, 'copy2', side_effect=OSError('disk full')):
+            with self.assertRaises(steps.InstallError) as error:
+                steps.Kit().run(self.ctx)
+        self.assertEqual(error.exception.id, 'kit.copy_failed')
+        self.assertEqual((self.kit / 'old-only.txt').read_text(), 'installed tools')
+        self.assertFalse(old.exists())
+
+    def test_blocked_recovery_keeps_the_backup_for_the_next_run(self):
+        old = self.kit.with_name(layouts.KIT + '.old')
+        self.kit.rename(old)
+        with mock.patch.object(steps.os, 'replace', side_effect=PermissionError('kit in use')), \
+             mock.patch.object(steps, 'KIT_RETRY_SECONDS', 0):
+            with self.assertRaises(steps.InstallError) as error:
+                steps.Kit().run(self.ctx)
+        self.assertEqual(error.exception.id, 'kit.in_use')
+        self.assertEqual((old / 'old-only.txt').read_text(), 'installed tools')
+        steps.Kit().run(self.ctx)
+        self.assertEqual((self.kit / 'VERSION').read_text(), 'new release')
+        self.assertFalse(old.exists())
+
+    def test_cancel_during_publication_restores_the_installed_kit(self):
+        replace = os.replace
+        new = self.kit.with_name(layouts.KIT + '.new')
+
+        def cancel_new(src, dst):
+            if Path(src) == new:
+                raise KeyboardInterrupt
+            return replace(src, dst)
+
+        with mock.patch.object(steps.os, 'replace', side_effect=cancel_new):
+            with self.assertRaises(KeyboardInterrupt):
+                steps.Kit().run(self.ctx)
+        self.assertEqual((self.kit / 'VERSION').read_text(), 'installed release')
+        self.assertEqual((self.kit / 'old-only.txt').read_text(), 'installed tools')
+        self.assertFalse(self.kit.with_name(layouts.KIT + '.old').exists())
+
+    def test_failed_publication_restores_the_installed_kit(self):
+        replace = os.replace
+        new = self.kit.with_name(layouts.KIT + '.new')
+
+        def reject_new(src, dst):
+            if Path(src) == new:
+                raise PermissionError('new kit is still being scanned')
+            return replace(src, dst)
+
+        with mock.patch.object(steps.os, 'replace', side_effect=reject_new), \
+             mock.patch.object(steps, 'KIT_RETRY_SECONDS', 0):
+            with self.assertRaises(steps.InstallError) as error:
+                steps.Kit().run(self.ctx)
+        self.assertEqual(error.exception.id, 'kit.in_use')
+        self.assertEqual((self.kit / 'old-only.txt').read_text(), 'installed tools')
+
+
 @unittest.skipUnless(steps.os.name == 'nt', 'the build kit is Windows-only')
 class KitTest(unittest.TestCase):
     """The build kit: the setup's release folder copied into the install folder, the later steps and the rebuild
@@ -947,8 +1325,11 @@ class KitTest(unittest.TestCase):
         self.layout = fake_release(self.setup)
         self.missing = mock.patch.object(Layout, 'missing', lambda self, cpu='v3': [])
         self.missing.start()
+        self.releases = []
 
     def tearDown(self):
+        for release in self.releases:
+            release()
         self.missing.stop()
         self.tmp.cleanup()
 
@@ -988,6 +1369,59 @@ class KitTest(unittest.TestCase):
         ctx, _ = self.install()
         self.assertEqual(ctx.layout.release, '1.1+def')
         self.assertFalse((self.dest / 'build-kit' / 'tools' / 'old-only').exists())
+
+    def hold_while_copying(self, release_after):
+        """A scanner: every file the kit copy writes stays open without FILE_SHARE_DELETE until release_after seconds
+        have passed (None: for the whole test)."""
+        real, held = shutil.copy2, []
+
+        def copy2(src, dst, **kw):
+            out = real(src, dst, **kw)
+            held.append(open(dst, 'rb'))
+            return out
+
+        def release():
+            while held:
+                held.pop().close()
+
+        self.releases.append(release)
+        if release_after is not None:
+            threading.Timer(release_after, release).start()
+        return mock.patch.object(steps.shutil, 'copy2', copy2)
+
+    def run_kit(self, seconds, release_after):
+        log_path = Path(self.tmp.name) / 'install.log'
+        rep = Reporter(out=io.StringIO(), log_path=log_path)
+        self.releases.append(rep.log_file.close)
+        ctx = SimpleNamespace(layout=self.layout, dest=self.dest, reporter=rep)
+        with self.hold_while_copying(release_after), mock.patch.object(steps, 'KIT_RETRY_SECONDS', seconds, create=True),                 mock.patch.object(steps, 'KIT_RETRY_PAUSE', 0.1, create=True):
+            try:
+                steps.Kit().run(ctx)
+            except steps.InstallError as e:
+                return e, log_path.read_text(encoding='utf-8')
+        return None, log_path.read_text(encoding='utf-8')
+
+    def test_a_scanner_holding_the_new_kit_for_a_few_seconds_only_delays_the_install(self):
+        error, log = self.run_kit(4, 1.0)
+        self.assertIsNone(error)
+        self.assertTrue((self.dest / 'build-kit' / 'VERSION').is_file())
+        self.assertFalse((self.dest / 'build-kit.new').exists())
+        self.assertIn('retrying', log)
+
+    def test_a_scanner_that_never_lets_go_fails_with_the_os_error_and_keeps_the_old_kit(self):
+        self.install()
+        (self.dest / 'build-kit' / 'tools' / 'old-only').write_text('old')
+        self.layout = fake_release(Path(self.tmp.name) / 'TotK-Setup-2', '1.1+def')
+        error, log = self.run_kit(1, None)
+        self.assertEqual(error.id, 'kit.in_use')
+        self.assertEqual((self.dest / 'build-kit' / 'tools' / 'old-only').read_text(), 'old')
+        self.assertIn('WinError', log)
+
+    def test_a_scanner_that_never_lets_go_with_no_old_kit_fails_cleanly(self):
+        error, log = self.run_kit(1, None)
+        self.assertEqual(error.id, 'kit.in_use')
+        self.assertFalse((self.dest / 'build-kit').exists())
+        self.assertIn('WinError', log)
 
     def test_rebuild_command_is_relative_to_the_install_folder(self):
         ctx, _ = self.install()
@@ -1189,7 +1623,7 @@ class ShapesTest(unittest.TestCase):
         self.assertEqual([screens.prompts_style(t) for t in ('', 'prompts = pc', 'prompts = xbox',
                                                              'pad_layout = nintendo\nprompts = xbox',
                                                              'pad_layout = xbox_prompts', 'prompts = nintendo')],
-                         [None, 'pc', 'xbox-label', 'xbox', 'xbox', None])
+                         ['live', 'pc', 'xbox-label', 'xbox', 'xbox', None])
         self.assertEqual([screens.prompts_style(t) for t in ('prompts = playstation', 'prompts = PS',
                                                              'pad_layout = nintendo\nprompts = playstation',
                                                              'pad_layout = xbox\nprompts = playstation')],
@@ -1213,11 +1647,11 @@ class ShapesTest(unittest.TestCase):
         (self.dest / 'totk.ini').write_text('[display]\noutput_res = 3000x2000\n[input]\nprompts = pc\n')
         self.assertEqual(screens.wanted(self.dest, [(3440, 1440), (1920, 1080), (800, 1280)]),
                          (['2560x1080', '3440x1440', '1280x800', '1920x1280'], 'pc'))
-        self.assertEqual(screens.wanted(self.dest / 'none', [(2560, 1440)]), ([], None))
+        self.assertEqual(screens.wanted(self.dest / 'none', [(2560, 1440)]), ([], 'live'))
 
     def test_wanted_unlisted_output_res_gets_its_own_size(self):
         (self.dest / 'totk.ini').write_text('output_res = 2560x1200\n')
-        self.assertEqual(screens.wanted(self.dest, [(2560, 1200), (1600, 1200)]), (['1440x1080', '2560x1200'], None))
+        self.assertEqual(screens.wanted(self.dest, [(2560, 1200), (1600, 1200)]), (['1440x1080', '2560x1200'], 'live'))
 
     def test_layout_settings_keep_the_last_nonempty_value(self):
         for empty in ('', '   ', '""'):
@@ -1386,9 +1820,23 @@ class ShapesTest(unittest.TestCase):
     def test_pc_prompts_writes_only_the_16_9_folder(self):
         (self.dest / 'totk.ini').write_text('[input]\nbind_attack = key:f\n')
         self.assertEqual(steps.PcPrompts().run(self.ctx), {})
-        self.assertEqual([p.name for p in self.dest.iterdir() if p.is_dir()], ['romfs-patches-pc'])
-        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(sorted(p.name for p in self.dest.iterdir() if p.is_dir()),
+                         ['romfs-patches-live', 'romfs-patches-pc'])
+        self.assertEqual(len(self.calls), 2)
         self.assertEqual(self.calls[0][-2:], ['--binds', str(self.dest / 'totk.ini')])
+        self.assertEqual(self.calls[1][-2:], ['--prompts', 'live'])
+
+    def test_pc_prompts_pass_prefixed_and_bom_bindings_and_track_changes(self):
+        self.ctx.keys['extract'] = 'e'
+        path = self.dest / 'totk.ini'
+        step = steps.PcPrompts()
+        path.write_text('\ufeffTOTK_BIND_A = "key:f"\n', encoding='utf-8')
+        before = step.key(self.ctx)
+        self.assertEqual(steps.pc_binds(self.dest), ['--binds', path])
+        path.write_text('\ufeffTOTK_BIND_A = "key:g"\n', encoding='utf-8')
+        self.assertNotEqual(step.key(self.ctx), before)
+        self.assertEqual(step.run(self.ctx), {})
+        self.assertEqual(self.calls[0][-2:], ['--binds', str(path)])
 
 
 class FontsTest(unittest.TestCase):
@@ -1414,13 +1862,13 @@ class FontsTest(unittest.TestCase):
         self.ctx.reporter.close()
         self.tmp.cleanup()
 
-    def fake_tool(self, files=None, code=0):
+    def fake_tool(self, files=None, code=0, data=b'bfttf'):
         """Stand-in for extract_shared_fonts.py: writes the requested files where --output points."""
         def run(ctx, step, script, args):
             out = Path(args[args.index('--output') + 1])
             out.mkdir(parents=True)
             for name in steps.SHARED_FONT_FILES if files is None else files:
-                (out / name).write_bytes(b'bfttf')
+                (out / name).write_bytes(data)
             (out / 'manifest.json').write_text('{}')
             log = ctx.temp / 'fonts.log'
             log.write_text('error line\n')
@@ -1445,6 +1893,24 @@ class FontsTest(unittest.TestCase):
         self.assertEqual(steps.Fonts().run(self.ctx), {})
         self.assertFalse((self.dest / 'shared-fonts').exists())
 
+    def test_automatic_extracts_supplied_firmware_fonts(self):
+        self.ctx.lang = self.ctx.options.lang = 'auto'
+        self.fake_tool()
+        step = steps.Fonts()
+        self.assertFalse(step.current(self.ctx, {}))
+        self.assertEqual(step.run(self.ctx), {'files': 6})
+        self.assertTrue(step.current(self.ctx, {}))
+        self.assertTrue(step.verify(self.ctx, {}))
+        (self.dest / steps.SHARED_FONTS / steps.SHARED_FONT_FILES[3]).unlink()
+        self.assertFalse(step.verify(self.ctx, {}))
+
+    def test_automatic_without_firmware_preserves_existing_fonts(self):
+        original = self.old_fonts()
+        self.ctx.lang = self.ctx.options.lang = 'auto'
+        self.ctx.options.firmware = None
+        self.assertEqual(steps.Fonts().run(self.ctx), {})
+        self.assertEqual(self.font_snapshot(), original)
+
     def test_noop_for_other_languages(self):
         self.ctx.lang, self.ctx.options.lang = 'en-US', 'en-US'
         self.fake_tool()
@@ -1459,6 +1925,111 @@ class FontsTest(unittest.TestCase):
             steps.Fonts().run(self.ctx)
         self.assertEqual(e.exception.id, 'fonts.failed')
         self.assertTrue(steps.shared_fonts_ready(self.dest))
+
+    def font_snapshot(self, folder=None):
+        folder = folder or self.dest / steps.SHARED_FONTS
+        return {p.name: p.read_bytes() for p in folder.iterdir() if p.is_file()}
+
+    def old_fonts(self):
+        self.fake_tool(data=b'old-font')
+        steps.Fonts().run(self.ctx)
+        snapshot = self.font_snapshot()
+        self.fake_tool(data=b'new-font')
+        return snapshot
+
+    def publication_failure(self, error=PermissionError, rollback=False):
+        target = self.dest / steps.SHARED_FONTS
+        old = target.with_name(steps.SHARED_FONTS + '.old')
+        original_replace, original_move = steps.os.replace, steps.shutil.move
+        def replace(src, dst):
+            if Path(dst) == target and (rollback or Path(src) != old):
+                raise error('fixture publication failure')
+            return original_replace(src, dst)
+        def move(src, dst, *args, **kwargs):
+            if Path(dst) == target:
+                raise error('fixture publication failure')
+            return original_move(src, dst, *args, **kwargs)
+        return mock.patch.object(steps.os, 'replace', side_effect=replace), \
+            mock.patch.object(steps.shutil, 'move', side_effect=move)
+
+    def test_failed_publication_keeps_every_old_file(self):
+        old = self.old_fonts()
+        rename, move = self.publication_failure()
+        with rename, move:
+            with self.assertRaises(steps.InstallError) as error:
+                steps.Fonts().run(self.ctx)
+        self.assertEqual(error.exception.id, 'fonts.copy_failed')
+        self.assertTrue(steps.shared_fonts_ready(self.dest))
+        self.assertEqual(self.font_snapshot(), old)
+        self.assertEqual(steps.Fonts().run(self.ctx), {'files': 6})
+        self.assertEqual((self.dest / steps.SHARED_FONTS / steps.SHARED_FONT_FILES[0]).read_bytes(), b'new-font')
+
+    def test_cancelled_publication_restores_every_old_file(self):
+        old = self.old_fonts()
+        rename, move = self.publication_failure(KeyboardInterrupt)
+        with rename, move:
+            with self.assertRaises(KeyboardInterrupt):
+                steps.Fonts().run(self.ctx)
+        self.assertEqual(self.font_snapshot(), old)
+
+    def test_failed_staging_keeps_every_old_file(self):
+        old = self.old_fonts()
+        with mock.patch.object(steps.shutil, 'copytree', side_effect=OSError('fixture disk full')):
+            with self.assertRaises(steps.InstallError) as error:
+                steps.Fonts().run(self.ctx)
+        self.assertEqual(error.exception.id, 'fonts.copy_failed')
+        self.assertEqual(self.font_snapshot(), old)
+
+    def test_failed_backup_rename_keeps_every_old_file(self):
+        old = self.old_fonts()
+        target = self.dest / steps.SHARED_FONTS
+        original = steps.os.replace
+        def replace(src, dst):
+            if Path(src) == target:
+                raise PermissionError('fixture backup rename failure')
+            return original(src, dst)
+        with mock.patch.object(steps.os, 'replace', side_effect=replace):
+            with self.assertRaises(steps.InstallError):
+                steps.Fonts().run(self.ctx)
+        self.assertEqual(self.font_snapshot(), old)
+
+    def test_failed_rollback_retains_recoverable_backup_without_firmware(self):
+        old = self.old_fonts()
+        rename, move = self.publication_failure(rollback=True)
+        with rename, move:
+            with self.assertRaises(steps.InstallError):
+                steps.Fonts().run(self.ctx)
+        backup = self.dest / (steps.SHARED_FONTS + '.old')
+        self.assertEqual(self.font_snapshot(backup), old)
+        self.ctx.options.firmware = None
+        self.assertFalse(steps.Fonts().current(self.ctx, {'files': 6}))
+        self.assertEqual(steps.Fonts().run(self.ctx), {})
+        self.assertEqual(self.font_snapshot(), old)
+        self.assertFalse(backup.exists())
+
+    def test_interrupted_rename_is_recovered_for_other_languages(self):
+        old = self.old_fonts()
+        target = self.dest / steps.SHARED_FONTS
+        target.rename(target.with_name(steps.SHARED_FONTS + '.old'))
+        self.ctx.lang = self.ctx.options.lang = 'en-US'
+        self.ctx.options.firmware = None
+        self.assertFalse(steps.Fonts().current(self.ctx, {'files': 6}))
+        self.assertEqual(steps.Fonts().run(self.ctx), {})
+        self.assertEqual(self.font_snapshot(), old)
+
+    def test_old_cleanup_failure_keeps_the_new_complete_set(self):
+        self.old_fonts()
+        original = steps.remove
+        backup = self.dest / (steps.SHARED_FONTS + '.old')
+        def remove(path):
+            if path == backup and path.exists():
+                raise PermissionError('fixture cleanup failure')
+            original(path)
+        with mock.patch.object(steps, 'remove', side_effect=remove):
+            self.assertEqual(steps.Fonts().run(self.ctx), {'files': 6})
+        self.assertTrue(steps.shared_fonts_ready(self.dest))
+        self.assertEqual((self.dest / steps.SHARED_FONTS / steps.SHARED_FONT_FILES[0]).read_bytes(), b'new-font')
+        self.assertTrue(steps.Fonts().current(self.ctx, {'files': 6}))
 
     def test_incomplete_output_is_an_error(self):
         self.fake_tool(files=steps.SHARED_FONT_FILES[:1])
@@ -1495,6 +2066,27 @@ class FontsTest(unittest.TestCase):
 
 
 class EventsTest(unittest.TestCase):
+    def test_locked_temporary_file_keeps_original_error(self):
+        with tempfile.TemporaryDirectory() as d:
+            src = Path(d) / 'source'
+            src.write_text('fixture')
+            with mock.patch('os.replace', side_effect=OSError('replace failed')), \
+                    mock.patch.object(Path, 'unlink', side_effect=PermissionError('locked')), \
+                    self.assertRaisesRegex(OSError, 'replace failed'):
+                steps.replace_file(src, Path(d) / 'target')
+
+    def test_replace_failure_preserves_existing_files(self):
+        with tempfile.TemporaryDirectory() as d:
+            src, dst, other = (Path(d) / name for name in ('source', 'target', 'target.tmp'))
+            for p in (src, dst, other):
+                p.write_text(p.name)
+            for op in ('shutil.copy2', 'os.replace'):
+                with mock.patch(op, side_effect=OSError('fixture')), self.assertRaises(OSError):
+                    steps.replace_file(src, dst)
+                self.assertEqual(set(Path(d).iterdir()), {src, dst, other})
+                self.assertEqual(dst.read_text(), dst.name)
+                self.assertEqual(other.read_text(), other.name)
+
     def test_lines_are_json_and_the_log_is_english(self):
         with tempfile.TemporaryDirectory() as d:
             out = io.StringIO()
@@ -1591,6 +2183,51 @@ class DlssTest(unittest.TestCase):
         self.assertEqual(steps.Dlss().run(self.ctx), {'kept': True})
         self.assertEqual((self.dest / 'nvngx_dlss.dll').read_bytes(), b'newer')
         self.assertEqual(self.warnings(), ['warn.dlss_kept'])
+
+    def plan_record(self, record, host):
+        state = {'format': 1, 'release': 'same', 'inputs': {}, 'steps': {
+            'dlss': {'key': steps.Dlss().key(self.ctx), 'release': 'same', **record}}}
+        ctx = runner.Context(SimpleNamespace(release='same'), self.dest, self.ctx.temp,
+                             self.ctx.reporter, self.ctx.options, state=state)
+        ctx.steps = [steps.Check(), steps.Dlss()]
+        # Exercise Check.key's early host probe before Dlss.current participates in planning.
+        with mock.patch.object(steps.Check, 'check_host', side_effect=lambda c: setattr(c, 'host', host)):
+            ctx.plan()
+        return ctx
+
+    def test_no_rtx_record_retried_after_gpu_change(self):
+        rtx = self.ctx.host
+        amd = {'devices': [{'name': 'AMD Radeon RX 7800 XT'}]}
+        self.ctx.host = amd
+        record = steps.Dlss().run(self.ctx)
+        self.assertEqual(record, {'skipped': 'no_rtx'})
+        self.assertFalse(self.plan_record(record, amd).runs['dlss'])
+        ctx = self.plan_record(record, rtx)
+        self.assertTrue(ctx.runs['dlss'])
+        self.assertEqual(steps.Dlss().run(ctx), {'installed': steps.DLSS_VERSION})
+        self.assertEqual((self.dest / steps.DLSS_DLL).read_bytes(), self.src.read_bytes())
+
+    def test_non_windows_record_retried_on_windows(self):
+        ctx = self.plan_record({'skipped': 'not_windows'}, self.ctx.host)
+        self.assertTrue(ctx.runs['dlss'])
+        self.assertEqual(steps.Dlss().run(ctx), {'installed': steps.DLSS_VERSION})
+
+    def test_removed_custom_library_is_downloaded_on_resume(self):
+        target = self.dest / steps.DLSS_DLL
+        target.write_bytes(b'custom')
+        record = steps.Dlss().run(self.ctx)
+        self.assertEqual(record, {'kept': True})
+        self.assertFalse(self.plan_record(record, self.ctx.host).runs['dlss'])
+        target.unlink()
+        ctx = self.plan_record(record, self.ctx.host)
+        self.assertTrue(ctx.runs['dlss'])
+        self.assertEqual(steps.Dlss().run(ctx), {'installed': steps.DLSS_VERSION})
+        self.assertEqual(target.read_bytes(), self.src.read_bytes())
+
+    def test_disabled_step_stays_current_without_a_library(self):
+        self.ctx.options.dlss = False
+        ctx = self.plan_record({}, self.ctx.host)
+        self.assertFalse(ctx.runs['dlss'])
 
     def test_skipped_without_an_rtx_gpu(self):
         self.ctx.host = {'devices': [{'name': 'AMD Radeon RX 7800 XT', 'api': [1, 3, 0], 'type': 2}]}
@@ -1811,6 +2448,107 @@ class FsrTest(unittest.TestCase):
         self.assertFalse((self.dest / self.NAMES[0]).exists())
         self.assertEqual(self.warnings(), ['warn.fsr_kept'])
 
+    def test_publication_failure_removes_new_files_and_retry_installs(self):
+        original = steps.replace_file
+        for fail_at in (1, 2):
+            with self.subTest(fail_at=fail_at):
+                calls = []
+                def publish(src, dst):
+                    calls.append(dst)
+                    if len(calls) == fail_at:
+                        raise PermissionError('fixture publication failure')
+                    original(src, dst)
+                with mock.patch.object(steps, 'replace_file', side_effect=publish):
+                    self.assertEqual(steps.Fsr().run(self.ctx), {'failed': True})
+                self.assertFalse(list(self.dest.iterdir()))
+                self.assertFalse(list(self.ctx.temp.iterdir()))
+                self.assertEqual(steps.Fsr().run(self.ctx), {'installed': steps.FSR_VERSION})
+                for name in self.NAMES:
+                    (self.dest / name).unlink()
+
+    def test_completes_either_matching_half_without_replacing_it(self):
+        for existing in self.NAMES:
+            with self.subTest(existing=existing):
+                path = self.dest / existing
+                path.write_bytes((self.src / existing).read_bytes())
+                # No source download or publication is allowed for the existing member.
+                (self.src / existing).rename(self.src / (existing + '.saved'))
+                original = steps.replace_file
+                with mock.patch.object(steps, 'replace_file', wraps=original) as publish:
+                    self.assertFalse(steps.Fsr().current(self.ctx, {'kept': True}))
+                    self.assertEqual(steps.Fsr().run(self.ctx), {'installed': steps.FSR_VERSION})
+                    self.assertEqual([call.args[1].name for call in publish.call_args_list],
+                                     [name for name in self.NAMES if name != existing])
+                (self.src / (existing + '.saved')).rename(self.src / existing)
+                for name in self.NAMES:
+                    self.assertEqual((self.dest / name).read_bytes(), (self.src / name).read_bytes())
+                    (self.dest / name).unlink()
+
+    def test_failed_repair_keeps_existing_matching_member(self):
+        path = self.dest / self.NAMES[0]
+        content = (self.src / self.NAMES[0]).read_bytes()
+        path.write_bytes(content)
+        with mock.patch.object(steps, 'replace_file', side_effect=PermissionError('fixture')):
+            self.assertEqual(steps.Fsr().run(self.ctx), {'failed': True})
+        self.assertEqual(path.read_bytes(), content)
+        self.assertFalse((self.dest / self.NAMES[1]).exists())
+        self.assertEqual(steps.Fsr().run(self.ctx), {'installed': steps.FSR_VERSION})
+
+    def test_matching_complete_pair_needs_no_download(self):
+        for name in self.NAMES:
+            (self.dest / name).write_bytes((self.src / name).read_bytes())
+        with mock.patch.object(steps.urllib.request, 'urlopen', side_effect=AssertionError('download')):
+            self.assertEqual(steps.Fsr().run(self.ctx), {'installed': steps.FSR_VERSION})
+        self.assertTrue(steps.Fsr().current(self.ctx, {'kept': True}))
+
+    def test_custom_pair_is_kept_even_with_one_matching_member(self):
+        (self.dest / self.NAMES[0]).write_bytes((self.src / self.NAMES[0]).read_bytes())
+        (self.dest / self.NAMES[1]).write_bytes(b'custom')
+        self.assertTrue(steps.Fsr().current(self.ctx, {'kept': True}))
+        self.assertEqual(steps.Fsr().run(self.ctx), {'kept': True})
+        self.assertEqual((self.dest / self.NAMES[1]).read_bytes(), b'custom')
+
+    def test_cancel_cleans_new_publications_and_propagates(self):
+        original = steps.replace_file
+        def publish(src, dst):
+            if dst.name == self.NAMES[1]:
+                raise KeyboardInterrupt()
+            original(src, dst)
+        with mock.patch.object(steps, 'replace_file', side_effect=publish):
+            with self.assertRaises(KeyboardInterrupt):
+                steps.Fsr().run(self.ctx)
+        self.assertFalse(list(self.dest.iterdir()))
+        self.assertFalse(list(self.ctx.temp.iterdir()))
+
+    def test_cleanup_failure_leaves_a_repairable_matching_half(self):
+        original_publish, original_remove = steps.replace_file, steps.remove
+        def publish(src, dst):
+            if dst.name == self.NAMES[1]:
+                raise PermissionError('fixture publication failure')
+            original_publish(src, dst)
+        def remove(path):
+            if path == self.dest / self.NAMES[0]:
+                raise PermissionError('fixture cleanup failure')
+            original_remove(path)
+        with mock.patch.object(steps, 'replace_file', side_effect=publish), \
+             mock.patch.object(steps, 'remove', side_effect=remove):
+            self.assertEqual(steps.Fsr().run(self.ctx), {'failed': True})
+        self.assertFalse(steps.Fsr().current(self.ctx, {'kept': True}))
+        self.assertEqual(steps.Fsr().run(self.ctx), {'installed': steps.FSR_VERSION})
+
+    def test_parked_empty_or_matching_half_is_planned_again(self):
+        for matching_half in (False, True):
+            with self.subTest(matching_half=matching_half):
+                if matching_half:
+                    (self.dest / self.NAMES[0]).write_bytes((self.src / self.NAMES[0]).read_bytes())
+                state = {'format': 1, 'release': 'old', 'inputs': {}, 'steps': {
+                    'fsr': {'key': steps.Fsr().key(self.ctx), 'release': 'old', 'kept': True}}}
+                ctx = runner.Context(SimpleNamespace(release='new'), self.dest, self.ctx.temp,
+                                     self.ctx.reporter, self.ctx.options, state=state)
+                ctx.steps = [steps.Fsr()]
+                ctx.plan()
+                self.assertTrue(ctx.runs['fsr'])
+
     def test_downloads_on_an_nvidia_gpu(self):
         self.ctx.host = {'devices': [{'name': 'NVIDIA GeForce GTX 1050', 'api': [1, 3, 0], 'type': 2}]}
         rec = steps.Fsr().run(self.ctx)
@@ -1828,6 +2566,63 @@ class FsrTest(unittest.TestCase):
         ctx.steps = [steps.Fsr()]
         ctx.plan()
         self.assertTrue(ctx.runs['fsr'])
+
+
+class InstallInSetupFolderTest(unittest.TestCase):
+    """Issue #723: installing into the release folder itself succeeds when it holds only release items."""
+
+    def run_check(self, dest, root, dev=False):
+        layout = SimpleNamespace(root=root, dev=dev, missing=lambda cpu: [])
+        ctx = SimpleNamespace(layout=layout, reporter=None, dest=dest,
+                              temp=dest / 'build-cache' / 'work', mode='install', state={},
+                              options=SimpleNamespace(lang='xx', firmware=None))
+        with self.assertRaises(steps.InstallError) as e:
+            steps.Check().run(ctx)
+        return e.exception.id
+
+    def test_release_folder_passes_empty_check(self):
+        with tempfile.TemporaryDirectory() as d:
+            dest = Path(d)
+            (dest / 'TotK-Setup.exe').write_bytes(b'exe')
+            (dest / 'VERSION').write_text('0.5.3\n', encoding='utf-8')
+            (dest / 'bin').mkdir()
+            (dest / 'recomplauncher.json').write_text('{}\n', encoding='utf-8')
+            self.assertEqual(self.run_check(dest, dest, dev=False), 'check.lang_unknown')
+
+    def test_stray_file_in_release_folder_is_refused(self):
+        with tempfile.TemporaryDirectory() as d:
+            dest = Path(d)
+            (dest / 'TotK-Setup.exe').write_bytes(b'exe')
+            (dest / 'unrelated.txt').write_text('x', encoding='utf-8')
+            self.assertEqual(self.run_check(dest, dest, dev=False), 'check.dest_not_empty')
+
+    def test_other_folder_with_release_names_is_refused(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d) / 'setup'
+            dest = Path(d) / 'other'
+            root.mkdir()
+            dest.mkdir()
+            (dest / 'VERSION').write_text('0.5.3\n', encoding='utf-8')
+            self.assertEqual(self.run_check(dest, root, dev=False), 'check.dest_not_empty')
+
+    def test_dev_checkout_root_is_still_refused(self):
+        with tempfile.TemporaryDirectory() as d:
+            dest = Path(d)
+            (dest / 'VERSION').write_text('0.5.3\n', encoding='utf-8')
+            self.assertEqual(self.run_check(dest, dest, dev=True), 'check.dest_not_empty')
+
+    def test_kit_copies_into_build_kit_when_dest_is_release_root(self):
+        with tempfile.TemporaryDirectory() as d:
+            dest = Path(d)
+            (dest / 'VERSION').write_text('0.5.3\n', encoding='utf-8')
+            (dest / 'TotK-Setup.exe').write_bytes(b'exe')
+            layout = SimpleNamespace(root=dest, dev=False, release='0.5.3')
+            ctx = SimpleNamespace(layout=layout, dest=dest, reporter=Reporter(out=io.StringIO()))
+            with mock.patch.object(layouts, 'uses_kit', return_value=True), \
+                    mock.patch.object(layouts, 'KIT_ITEMS', ('VERSION',)):
+                steps.Kit().run(ctx)
+            self.assertEqual((dest / layouts.KIT / 'VERSION').read_text(encoding='utf-8'), '0.5.3\n')
+            self.assertFalse((dest / layouts.KIT / 'TotK-Setup.exe').exists())
 
 
 if __name__ == '__main__':

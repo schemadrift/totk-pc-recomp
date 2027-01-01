@@ -437,11 +437,17 @@ def runtime_lib(out, llvm, pgo):
              '--gen', gen, '--out', build, *(['--pgo', newest[0][1]] if newest else [])],
             env=clean_env(llvm / 'bin', out / 'bin'))
         shutil.copy2(build / 'libtotkrt.a', rt / name)
+    copy_runtime_sources(rt)
+
+
+def copy_runtime_sources(rt):
+    """Files compiled at install time on Windows and Linux, including the standalone launcher."""
     for p in sorted((ROOT / 'runtime').rglob('*')):
         if p.suffix in RUNTIME_SUFFIXES and p.is_file():
             (rt / p.relative_to(ROOT / 'runtime')).parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(p, rt / p.relative_to(ROOT / 'runtime'))
-    for name in sorted(build_game.INSTALL_SIDE):   # compiled at install, so left out of libtotkrt.a
+    for name in sorted(build_game.INSTALL_SIDE | {build_game.CONFIG_SOURCE}):
+        (rt / name).parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(ROOT / 'runtime' / name, rt / name)
 
 
@@ -463,6 +469,24 @@ def build_sources(out, pgo):
     shutil.copy2(ROOT / 'totk.ini.example', out / 'totk.ini.example')
     shutil.copy2(ROOT / 'THIRD_PARTY_NOTICES.md', out / 'THIRD_PARTY_NOTICES.md')
     (out / 'VERSION').write_text(version() + '\n', encoding='utf-8')
+
+
+# RecompLauncher runs this for recomplauncher.json's "prepare": the setup without its window (installer/recomplauncher.py)
+RECOMPLAUNCHER_CMD = '''@echo off
+rem RecompLauncher's setup step (recomplauncher.json, "prepare"): the setup without its window, on game\\ in this folder.
+"%~dp0python\\python.exe" -m installer.recomplauncher %*
+exit /b %errorlevel%
+'''
+
+
+def write_recomplauncher(out):
+    """recomplauncher.json and the command its setup step runs, at the top of the release folder, where RecompLauncher
+    reads them (docs/installer.md, "RecompLauncher"). Neither goes into the build kit (KIT_ITEMS). Windows release
+    only: the AppImage writes its own recomplauncher.json (make_release_linux.py build_entry), and a
+    recomplauncher.cmd in the unpacked AppImage would be the program RecompLauncher picks for the setup step, which it
+    then runs under Proton instead of AppRun."""
+    shutil.copy2(ROOT / 'recomplauncher.json', out / 'recomplauncher.json')
+    (out / 'recomplauncher.cmd').write_text(RECOMPLAUNCHER_CMD, encoding='ascii', newline='\r\n')
 
 
 def version():
@@ -623,6 +647,7 @@ def main():
     pgo = profiles()
     runtime_lib(out, llvm, pgo)
     build_sources(out, pgo)
+    write_recomplauncher(out)
     build_launcher(out, llvm)
     collect_licenses(out)
     check_folder(out)

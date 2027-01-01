@@ -30,12 +30,13 @@ typedef struct {
 
 void cheats_init(void);                    // after rt_patches_init: reads the mods' files and their build status
 int cheats_count(void);
-// 1 when a cheat of an enabled mod waits for a rebuild (CHEAT_REBUILD) and the setup left its rebuild command.
+// 1 when a code cheat, ExeFS patch or removed compiled plugin waits for a rebuild and the setup left its command.
 int cheats_rebuild_pending(void);
-// The next start rebuilds again for cheats whose last rebuild failed or was cancelled (the menu restarts after it).
+// The next start retries a rebuild that failed or was cancelled (the menu restarts after it).
 void cheats_rebuild_allow(void);
 const CheatInfo *cheats_info(int i);
 int cheats_on(int i);                      // the player's switch (1 for a master cheat)
+int cheats_any_active(void);               // 1 when any code, key or data cheat is switched on
 void cheats_set(int i, int on);            // switches at once and sets the cheat's setting (the menu saves totk.ini)
 const char *cheats_file(void);             // "<build id>.txt", the name the files have for this game version
 // Every presented frame (the present path): the data cheats' VM and the button state of CHEAT_KEY cheats.

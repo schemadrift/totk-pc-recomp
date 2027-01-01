@@ -1,11 +1,11 @@
 """Git worktrees for agent tasks: .worktrees/<tag> on branch task/<tag>, linked to the main checkout's ignored data.
 
-  worktree.py new <tag> [--base REF]       create the worktree and the links, print its path
-  worktree.py list                         worktrees with branch, ahead/behind main, dirty or not
+  worktree.py new <tag> [--base REF]       create the worktree (from dev by default) and the links, print its path
+  worktree.py list                         worktrees with branch, ahead/behind dev, dirty or not
   worktree.py remove <tag> [--delete-branch] [--force]
 
 A worktree holds tracked files only. build/, generated/, refs/, toolchain/, .venv/, .venv-py314/, game/, and the local
-agent setup .claude/ and notes/ of the main checkout appear in it as directory junctions, config.local.toml and
+agent setup .claude/, .agents/ and notes/ of the main checkout appear in it as junctions or symlinks, config.local.toml and
 CLAUDE.local.md as hard links. Nothing is copied.
 `remove` deletes the links first (os.rmdir / os.unlink never follow a junction), checks that none is left, and only
 then lets git delete the worktree. Stdlib only.
@@ -17,9 +17,10 @@ import subprocess
 import sys
 from pathlib import Path
 
-LINK_DIRS = ['build', 'generated', 'refs', 'toolchain', '.venv', '.venv-py314', 'game', '.claude', 'notes']
+LINK_DIRS = ['build', 'generated', 'refs', 'toolchain', '.venv', '.venv-py314', 'game', '.claude', '.agents', 'notes']
 LINK_FILES = ['config.local.toml', 'CLAUDE.local.md']
-MAIN_BRANCH = 'main'
+# Task branches start from and merge into dev; main moves only at a release.
+BASE_BRANCH = 'dev'
 TAG_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]*$')
 
 
@@ -88,12 +89,16 @@ def unlink_data(wt):
 
 
 def wt_path(main, tag):
-    return main / '.worktrees' / tag
+    if not TAG_RE.fullmatch(tag):
+        sys.exit(f'bad tag {tag!r}')
+    root = main / '.worktrees'
+    wt = root / tag
+    if is_link(root) or is_link(wt) or wt.resolve().parent != root.resolve():
+        sys.exit(f'unsafe worktree path {wt}')
+    return wt
 
 
 def cmd_new(a):
-    if not TAG_RE.match(a.tag):
-        sys.exit(f'bad tag {a.tag!r}')
     main = main_checkout(Path(__file__).resolve().parent)
     wt = wt_path(main, a.tag)
     if wt.exists():
@@ -122,7 +127,7 @@ def cmd_list(a):
     for w in worktrees(main):
         path = Path(w['worktree'])
         branch = w.get('branch', '(detached)').removeprefix('refs/heads/')
-        r = git(path, 'rev-list', '--left-right', '--count', f'{MAIN_BRANCH}...HEAD', check=False)
+        r = git(path, 'rev-list', '--left-right', '--count', f'{BASE_BRANCH}...HEAD', check=False)
         behind, ahead = r.stdout.split() if r.returncode == 0 else ('?', '?')
         dirty = bool(git(path, 'status', '--porcelain', check=False).stdout.strip())
         print(f'{path}  {branch}  ahead {ahead} behind {behind}  {"dirty" if dirty else "clean"}')
@@ -132,14 +137,14 @@ def cmd_remove(a):
     main = main_checkout(Path(__file__).resolve().parent)
     wt = wt_path(main, a.tag)
     branch = f'task/{a.tag}'
-    if not wt.is_dir():
+    if not wt.is_dir() or not (wt / '.git').is_file() or main_checkout(wt) != main:
         sys.exit(f'{wt} not found')
     if git(wt, 'status', '--porcelain').stdout.strip() and not a.force:
         sys.exit(f'{wt} has uncommitted changes; commit them or pass --force')
     if a.delete_branch and not a.force:
-        merged = git(main, 'branch', '--merged', MAIN_BRANCH, '--format=%(refname:short)').stdout.split()
+        merged = git(main, 'branch', '--merged', BASE_BRANCH, '--format=%(refname:short)').stdout.split()
         if branch not in merged:
-            sys.exit(f'{branch} is not merged into {MAIN_BRANCH}; pass --force to delete it anyway')
+            sys.exit(f'{branch} is not merged into {BASE_BRANCH}; pass --force to delete it anyway')
     unlink_data(wt)
     git(main, 'worktree', 'remove', *(['--force'] if a.force else []), str(wt))
     print(f'removed {wt}')
@@ -153,7 +158,7 @@ def main():
     sub = ap.add_subparsers(dest='cmd', required=True)
     p = sub.add_parser('new')
     p.add_argument('tag')
-    p.add_argument('--base', default=MAIN_BRANCH)
+    p.add_argument('--base', default=BASE_BRANCH)
     p.set_defaults(fn=cmd_new)
     sub.add_parser('list').set_defaults(fn=cmd_list)
     p = sub.add_parser('remove')
