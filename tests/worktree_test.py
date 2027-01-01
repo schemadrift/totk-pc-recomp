@@ -50,7 +50,7 @@ def make_repo(base):
     shutil.copy(ROOT / 'tools' / 'worktree.py', main / 'tools' / 'worktree.py')
     (main / '.gitignore').write_text(IGNORED)
     (main / 'README.md').write_text('x\n')
-    git(main, 'init', '-b', 'main')
+    git(main, 'init', '-b', worktree.BASE_BRANCH)
     git(main, 'config', 'user.email', 't@t')
     git(main, 'config', 'user.name', 't')
     git(main, 'add', '.')
@@ -74,6 +74,20 @@ def main():
         # tools/worktree.py new / status / remove
         wt = Path(tool(main_dir, 'new', 'a').strip())
         assert wt.resolve() == (main_dir / '.worktrees' / 'a').resolve(), wt
+        for tag in ('..', '.', '../a', str(main_dir)):
+            r = subprocess.run([sys.executable, str(main_dir / 'tools/worktree.py'), 'remove', tag, '--force'],
+                               capture_output=True, text=True)
+            assert r.returncode and 'bad tag' in r.stderr, r
+            check(main_dir, 'invalid remove refused')
+        alias = wt.parent / 'alias'
+        worktree.make_junction(main_dir, alias)
+        try:
+            r = subprocess.run([sys.executable, str(main_dir / 'tools/worktree.py'), 'remove', 'alias', '--force'],
+                               capture_output=True, text=True)
+            assert r.returncode and 'unsafe worktree path' in r.stderr, r
+            check(main_dir, 'link to main refused')
+        finally:
+            worktree.drop_link(alias)
         for d in worktree.LINK_DIRS:
             if (main_dir / d).is_dir():
                 assert os.path.isjunction(wt / d), d

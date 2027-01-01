@@ -206,23 +206,22 @@ def build_bin(out, llvm, sysroot):
 
 # ---- runtime/ ----------------------------------------------------------------------------------------------------------
 
-def runtime_lib(out, llvm, sysroot):
-    """libtotkrt.a (x86-64-v3) and libtotkrt-v2.a (x86-64-v2), so a machine without AVX2 can install too."""
+def runtime_lib(out, llvm, sysroot, pgo):
+    """libtotkrt.a (x86-64-v3) and libtotkrt-v2.a (x86-64-v2), so a machine without AVX2 can install too. pgo:
+    mr.profiles(), or {} with --no-pgo; the newest update's profile covers the runtime, as in
+    tools/make_release.py runtime_lib."""
     version = mr.lifted_version()
     rt = out / 'runtime'
+    newest = sorted(pgo.items())[-1:]
     for cpu, name in (('v3', 'libtotkrt.a'), ('v2', 'libtotkrt-v2.a')):
         build = CHECK / f'rtlib-{cpu}'
         shutil.rmtree(build, ignore_errors=True)
         run([sys.executable, ROOT / 'tools' / 'build_game.py', '--make-runtime-lib', '--toolchain', llvm,
              '--sysroot', sysroot, '--cpu', cpu, '--deps', out / 'runtime' / 'deps', '--ninja', out / 'bin' / 'ninja',
-             '--version', version, '--gen', MAIN_ROOT / 'generated' / version, '--out', build])
+             '--version', version, '--gen', MAIN_ROOT / 'generated' / version, '--out', build,
+             *(['--pgo', newest[0][1]] if newest else [])])
         shutil.copy2(build / 'libtotkrt.a', rt / name)
-    for p in sorted((ROOT / 'runtime').rglob('*')):
-        if p.suffix in mr.RUNTIME_SUFFIXES and p.is_file():
-            (rt / p.relative_to(ROOT / 'runtime')).parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(p, rt / p.relative_to(ROOT / 'runtime'))
-    for name in build_game.INSTALL_SIDE:
-        shutil.copy2(ROOT / 'runtime' / name, rt / name)
+    mr.copy_runtime_sources(rt)
     from PIL import Image   # Tk loads no .ico off Windows: the window and the AppImage take a PNG
     with Image.open(ROOT / 'runtime' / 'totk.ico') as ico:
         ico.size = max(ico.ico.sizes())
@@ -243,6 +242,7 @@ def used_sysroot_files(out, llvm, sysroot, rtlib_build):
     cc = [llvm / 'bin' / 'clang', '--target=x86_64-linux-gnu', f'--sysroot={sysroot}', '-I', out / 'runtime',
           '-I', out / 'runtime' / 'deps' / 'include', '-I', CHECK / 'rtlib']
     for i, src in enumerate([*(out / 'runtime' / n for n in sorted(build_game.INSTALL_SIDE)),
+                             out / 'runtime' / build_game.CONFIG_SOURCE,
                              ROOT / 'installer' / 'hostcheck.c']):
         # romfs.c needs the per-install romfs_config.h: whatever it reads up to there still lands in the .d file
         subprocess.run([str(c) for c in [*cc, '-fsyntax-only', '-MD', '-MF', probe / f'{i}.d', src]],
@@ -433,6 +433,29 @@ export PYTHONDONTWRITEBYTECODE=1
 export PYTHONNOUSERSITE=1
 export TCL_LIBRARY="$HERE/python/lib/tcl9.0"
 export TK_LIBRARY="$HERE/python/lib/tk9.0"
+if [ "$1" = "--port-updates" ]; then
+    shift
+    exec "$HERE/python/bin/python3" -I -m installer.updates "$@"
+fi
+# The game makes missing RomFS patch folders and a mod's UI layout copy with the bundled generator: its
+# build-cache/rebuild.txt names this AppImage, so it starts it with --make-romfs-patches first (runtime/romfs.c
+# prepare_tools).
+if [ "$1" = "--make-romfs-patches" ]; then
+    shift
+    exec "$HERE/python/bin/python3" "$HERE/tools/make_romfs_patches.py" "$@"
+fi
+# RecompLauncher's setup step (recomplauncher.json "prepare"): the setup without its window, on game/ beside AppRun in
+# the folder the launcher unpacked the AppImage to (installer/recomplauncher.py).
+if [ "$1" = "--launcher-prepare" ]; then
+    exec "$HERE/python/bin/python3" -m installer.recomplauncher "$@"
+fi
+# RecompLauncher's start (recomplauncher.json "start"): the game the setup built into game/, in its folder; exit code 2
+# without one, as TotK-Setup.exe --play (installer/launcher/launcher.c).
+if [ "$1" = "--play" ]; then
+    shift
+    [ -x "$HERE/game/totk" ] || exit 2
+    cd "$HERE/game" && exec ./totk "$@"
+fi
 exec "$HERE/python/bin/python3" -m installer.gui "$@"
 '''
 
@@ -450,6 +473,8 @@ Terminal=false
 def build_entry(out):
     (out / 'AppRun').write_text(APPRUN, encoding='utf-8')
     (out / 'AppRun').chmod(0o755)
+    # RecompLauncher reads it at the AppDir's top (docs/installer.md, "RecompLauncher")
+    shutil.copy2(ROOT / 'recomplauncher.json', out / 'recomplauncher.json')
     (out / 'totk-setup.desktop').write_text(DESKTOP, encoding='utf-8')
     shutil.copy2(out / 'runtime' / 'totk.png', out / 'totk-setup.png')
     (out / '.DirIcon').symlink_to('totk-setup.png')
@@ -470,6 +495,7 @@ def write_appimage(out, path):
 # The newest glibc any program or library in the folder may need: the official LLVM binaries and the cryptography
 # wheel are built against 2.34 (Ubuntu 22.04, Debian 12, SteamOS 3 have it); the game itself links the sysroot's 2.31.
 GLIBC_FLOOR = (2, 34)
+SYSROOT_GLIBC = (2, 31)   # Steam Runtime 3 sniper sysroot: binaries built by build_game.py must stay on or below this
 
 
 def check_glibc(out):
@@ -541,16 +567,24 @@ def prove(out, cpu='v3'):
          '--sysroot', out / 'llvm' / 'sysroot', '--deps', out / 'runtime' / 'deps', '--runtime', out / 'runtime',
          '--runtime-lib', out / 'runtime' / ('libtotkrt-v2.a' if cpu == 'v2' else 'libtotkrt.a'),
          '--ninja', out / 'bin' / 'ninja', '--version', version,
-         '--gen', gen, '--out', chk, '--exefs', ext / 'exefs', '--romfs', ext / 'romfs', '--profile', chk / 'profile'],
+         '--gen', gen, '--out', chk, '--exefs', ext / 'exefs', '--romfs', ext / 'romfs', '--profile', chk / 'profile',
+         *(['--pgo', pgo] if (pgo := out / 'data' / f'pgo-{version}.profdata').is_file() else [])],
         env=env)
     print(f'prove: build {time.time() - t0:.0f} s')
     shutil.copy2(out / 'bin' / 'libSDL3.so.0', chk / 'libSDL3.so.0')
     needed = subprocess.run(['readelf', '-d', str(chk / 'totk')], capture_output=True, text=True).stdout
     print('prove: needs', ', '.join(re.findall(r'\[(lib[^\]]+)\]', needed)))
-    glibc = sorted(set(re.findall(r'GLIBC_(\d+\.\d+)', subprocess.run(['readelf', '-V', str(chk / 'totk')],
+    for name in ('totk', 'totk-config'):
+        exe = chk / name
+        if not exe.is_file():
+            sys.exit(f'prove: {exe} was not built')
+        glibc = sorted(set(re.findall(r'GLIBC_(\d+\.\d+)', subprocess.run(['readelf', '-V', str(exe)],
                                                                          capture_output=True, text=True).stdout)),
-                   key=lambda v: tuple(map(int, v.split('.'))))
-    print(f'prove: newest glibc symbol version {glibc[-1] if glibc else "none"}')
+                       key=lambda v: tuple(map(int, v.split('.'))))
+        newest = tuple(map(int, glibc[-1].split('.'))) if glibc else (0, 0)
+        print(f'prove: {name} newest glibc symbol version {glibc[-1] if glibc else "none"}')
+        if newest > SYSROOT_GLIBC:
+            sys.exit(f'prove: {name} needs glibc {glibc[-1]}, above {".".join(map(str, SYSROOT_GLIBC))}')
     failed = []
     for probe in ['--selftest', *mr.PROBES]:
         r = subprocess.run([str(chk / 'totk'), probe], cwd=chk, capture_output=True, text=True, timeout=900)
@@ -566,6 +600,9 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument('--out', type=Path, required=True, help='release folder (replaced)')
     ap.add_argument('--appimage', type=Path, help='also pack the folder as this AppImage')
+    ap.add_argument('--no-pgo', action='store_true',
+                    help="leave the build/pgo profiles out: the runtime and the player's game compile without them (-O1), "
+                         'to tell a PGO problem apart')
     ap.add_argument('--prove', action='store_true', help='only run the compile-and-probe check on an existing folder')
     ap.add_argument('--cpu', choices=('v2', 'v3'), default='v3',
                     help='--prove: build and run the check for this CPU level (default v3)')
@@ -581,10 +618,11 @@ def main():
     sysroot = full_sysroot()
     build_deps(out, llvm, sysroot)
     build_bin(out, llvm, sysroot)
-    rtlib = runtime_lib(out, llvm, sysroot)
+    pgo = {} if args.no_pgo else mr.profiles()
+    rtlib = runtime_lib(out, llvm, sysroot, pgo)
     build_sysroot(out, sysroot, used_sysroot_files(out, llvm, sysroot, rtlib))
     build_python(out, llvm, sysroot)
-    mr.build_sources(out, {})   # no profiles: the Linux setup compiles without one (installer/layout.py, pgo_dir)
+    mr.build_sources(out, pgo)   # data/pgo-<v>.profdata; with --no-pgo none, and the setup compiles at -O1
     collect_licenses(out, sysroot)
     build_entry(out)
     mr.check_folder(out)

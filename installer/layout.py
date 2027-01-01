@@ -12,7 +12,7 @@ Release (docs/installer.md "Release layout"), root = the unpacked folder:
                             include/ + lib/ of Vulkan, SDL3, Opus, libvpx and VMA (build_game.py --deps)
     bin/                    totk_xlate.exe (+ totk_xlate.id), hactool.exe, ninja.exe, SDL3.dll, libopus-0.dll
     data/shader_list.tsv    the MacNativeGames shader list
-    data/pgo-<v>.profdata   the execution profile the update's code is compiled with (tools/pgo.py; Windows only);
+    data/pgo-<v>.profdata   the execution profile the update's code is compiled with (tools/pgo.py);
                             without one the game is built at -O1
     totk.ini.example
     VERSION                 the release version, one line
@@ -47,12 +47,15 @@ from pathlib import Path
 WIN = os.name == 'nt'
 EXE = '.exe' if WIN else ''
 UCRT = Path(r'C:\msys64\ucrt64\bin')
-SUPPORTED = ('1.2.1', '1.4.3', '1.1.0')   # updates the installer builds; the check identifies the player's by hash
+SUPPORTED = ('1.2.1', '1.4.3', '1.1.0', '1.1.1')   # updates the installer builds; the check identifies the player's by hash
 KIT = 'build-kit'   # the build kit's folder in the install folder
 # What the build kit holds of a release folder (tools/make_release.py writes them): all but TotK-Setup.exe. licenses/
 # and THIRD_PARTY_NOTICES.md go along with the binaries they cover.
 KIT_ITEMS = ('python', 'llvm', 'runtime', 'bin', 'recomp', 'tools', 'data', 'installer', 'licenses',
              'THIRD_PARTY_NOTICES.md', 'totk.ini.example', 'VERSION')
+# Top-level entries that ship in a Windows release folder (tools/make_release.py): the build kit items plus the setup
+# launcher and RecompLauncher files. Check.run accepts these when installing into the release folder itself (#723).
+RELEASE_ITEMS = KIT_ITEMS + ('TotK-Setup.exe', 'recomplauncher.json', 'recomplauncher.cmd')
 # The temp folder inside the install folder, for a layout that names none (every release); the check step does not
 # count it when it requires an empty install folder. Linux keeps the name its installs already use.
 TEMP_IN_DEST = Path('build-cache', 'work') if WIN else Path('.setup-temp')
@@ -84,7 +87,7 @@ class Layout:
     temp: Path | None = None
     sysroot: Path | None = None       # Linux release: what the game links against, instead of the host's
     runtime_lib_v2: Path | None = None   # libtotkrt-v2.a: the runtime for CPUs without AVX2 (build_game.py --cpu v2)
-    pgo_dir: Path | None = None       # pgo-<v>.profdata (tools/pgo.py); None: no profiles (Linux)
+    pgo_dir: Path | None = None       # pgo-<v>.profdata (tools/pgo.py); None: no profiles
 
     @property
     def clang(self):
@@ -154,7 +157,7 @@ def release_layout(root):
         xlate=root / 'bin' / ('totk_xlate' + EXE),
         dlls=(root / 'bin' / 'SDL3.dll', root / 'bin' / 'libopus-0.dll') if WIN else (root / 'bin' / 'libSDL3.so.0',),
         shader_list=root / 'data' / 'shader_list.tsv', ini_example=root / 'totk.ini.example',
-        pgo_dir=root / 'data' if WIN else None,
+        pgo_dir=root / 'data',   # a Linux release built with make_release_linux.py --no-pgo carries none
         # None: the install folder's TEMP_IN_DEST (temp_for). Windows: the rebuild's working state stays with the install
         # and its build kit. Linux: the AppImage is mounted read-only, and on a Steam Deck /home is often too full for
         # the generated C while the install folder is on the SD card

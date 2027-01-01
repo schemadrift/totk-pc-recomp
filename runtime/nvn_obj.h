@@ -140,7 +140,13 @@ typedef struct { int32_t value; } p_flag;   // TOTK: single boolean render state
 typedef struct { int32_t mode; int32_t pad; uint64_t addr; } p_render_cond;   // TOTK: SetRenderEnableConditional: mode 0 = render if the two NVNcounterData.counter values at addr / addr+16 are equal, 1 = if not equal
 typedef struct { int32_t enable; uint32_t index; } p_prim_restart;   // SetPrimitiveRestart: indexed strips restart at index
 typedef struct { float n, f; } p_depth_range;
-typedef struct { const prog_t *prog; int32_t stages; } p_bind_program;
+// A vertex, fragment or compute stage (NVN stages 0, 1, 5) of a bound program: its control section, code, code length
+// (control +0x704) and the offset of the compiler constants c1 after the code (+0x700); ctl NULL when the program has
+// none. Taken at the bind (nvn_bind_program), as the hardware takes the shader addresses into the command memory there:
+// the replay reads no program object, and a program set again after the bind leaves the commands before it alone.
+typedef struct { const uint8_t *ctl, *code; uint32_t len, c1; } p_prog_stage;
+typedef struct { const prog_t *prog; int32_t stages; uint32_t pad; uint64_t serial; p_prog_stage st[3]; } p_bind_program;
+void nvn_bind_program(p_bind_program *b, const prog_t *p, int stages);   // nvn_api_cmd.c
 typedef struct { int32_t kind; uint8_t bytes[0x18]; } p_bind_state;      // kind: 0 blend 1 color 2 chmask 3 ms 4 poly 5 ds 6 point size (float)
 typedef struct { int32_t first, n; uint32_t st[16]; } p_bind_vattr;
 typedef struct { int32_t first, n; vs_st st[16]; } p_bind_vstream;
@@ -151,7 +157,8 @@ typedef struct { int32_t stage, first, n, pad_; uint64_t src; uint64_t h[32]; } 
 typedef struct { int32_t face, value_mask, mask, ref, which; } p_stencil;  // which: 0 value mask 1 write mask 2 reference value
 typedef struct { float factor, units, clamp; } p_poly_offset;
 typedef struct { int32_t prim, first, count, base_instance, instances; } p_draw;   // TOTK: instances 0 = one instance (DrawArrays)
-typedef struct { int32_t prim, itype, count, base_vertex, base_instance, instances; uint64_t ibuf; } p_draw_idx;
+// grass_fade: base_instance is a fade word of host.h grass_fade_word, not the game's
+typedef struct { int16_t prim, grass_fade; int32_t itype, count, base_vertex, base_instance, instances; uint64_t ibuf; } p_draw_idx;
 typedef struct { int32_t x, y, z; uint64_t caller; } p_dispatch;   // caller: return address of the game call site (to locate the dispatcher)
 typedef struct { const dpool_t *pool; } p_set_pool;
 typedef struct { uint64_t src; const tex_t *tex; view_t view; uint8_t has_view; NVNcopyRegion r; int32_t flags; } p_copy_b2t;

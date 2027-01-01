@@ -8,6 +8,7 @@ path may be a JSON double-quoted string to preserve spaces, `#` and escaped char
   site <set> <module> <address> <original> <replacement> [<replacement> ...]
 
   spin <module> <head> <back-edge> [<back-edge> ...]
+  poll <module> <head> <back-edge> [<back-edge> ...]
 
   hook <module> <function> [<function> ...]
 
@@ -19,14 +20,18 @@ path may be a JSON double-quoted string to preserve spaces, `#` and escaped char
   code <set> <module> <offset> <old> <new>
   entry <module> <offset> [<offset> ...]
 
-<address> is a module offset (hex), <original> the instruction word the module has there (checked; a mismatch stops
-the generator), each <replacement> an instruction word (hex) or `@page:x<n>`, which is `adrp x<n>, <patch page>`
-encoded for the site's address. The patch page is the first 4 KiB page after main's image (layout.py leaves the rest
-of the 2 MiB-aligned module slot free); the runtime commits it and owns its contents. Words in use, by byte offset:
-+0..15 the frame-rate step (runtime/frame_rate.c), +16..55 the output, swapchain and scene sizes
-(runtime/resolution.c res_init), +56..59 the camera's aspect ratio (runtime/resolution.c res_init, set aspect), +60..63
-the field-of-view factor (runtime/resolution.c res_fov_live, set fov), +92..95 the sun shadow map size
-(runtime/resolution.c shadow_init, set shadow). A new set takes words outside these.
+<address> is a module offset (hex), <original> the instruction word the module has there (checked; a mismatch stops the
+generator), each <replacement> an instruction word (hex) or `@page:x<n>`, which is `adrp x<n>, <patch page>` encoded
+for the site's address. The patch page is the first 4 KiB page after main's image (layout.py leaves the rest of the 2
+MiB-aligned module slot free); the runtime commits it and owns its contents. Words in use, by byte offset: +0..15 the
+frame-rate step (runtime/frame_rate.c), +16..55 the output, swapchain and scene sizes (runtime/resolution.c res_init),
++56..59 the camera's aspect ratio (runtime/resolution.c res_init, set aspect), +60..63 the field-of-view factor
+(runtime/resolution.c res_fov_live, set fov), +64..79 the shadow cascade ends (runtime/resolution.c res_shadow_range,
+set cascade), +92..95 the sun shadow map size (runtime/resolution.c shadow_init, set shadow), +128..151 the grass map's
+extent, step and textures (runtime/resolution.c res_grass_range, set grass), +152..167 the full map's view bounds
+(runtime/resolution.c res_init, set mapview), +168..187 the grass blade and far grass ring distance factors of 1.4.3
+(runtime/resolution.c res_grass_range, set grass), and from +0xf80 the camera load sites' host call
+(runtime/mouse_direct.c, set mouse_direct). A new set takes words outside these.
 
 The replacement words are lifted at the site's address in place of the original instruction, and the generated C reads
 `if (rt_patch_on[<set>]) { replacement } else { original }`: one byte load and a branch per executed site. Several
@@ -51,7 +56,11 @@ writes patches.h (set names, switches, the page address, the contested sites) ne
 A `spin` line names a spin wait found by tools/spin_waits.py: a loop with head <head> that only another thread can end,
 and the direct branches back to it (module offsets). Each back-edge (checked: a b, b.cond, cbz / cbnz or tbz / tbnz to
 <head>) is lifted as `rt_spin_gate(c, <head>); goto <head>`, which keeps every register and only adds time
-(runtime/kernel.c kern_spin_gate).
+(runtime/kernel.c rt_spin_gate).
+
+A `poll` line marks the same kind of direct branch in a compute loop. Each taken back-edge polls a pending request
+to preempt its virtual core (runtime/cpu.h rt_loop_poll). The thread keeps computing unless a higher-priority
+waiter wants the core. The poll leaves guest registers unchanged.
 
 The plugin lines carry a mod's exlaunch plugin (layout.py plugin<N>), whose init runs at every start
 (runtime/plugin_init.c) and whose hooks are sites of its set (tools/exefs_plugins.py writes them from the plugin service
@@ -68,9 +77,11 @@ run's record; the design follows #845 by itaskaev2):
     (`@call` below), so the trampoline (the original relocated, b site+4) never runs.
   - `seed`: function starts of the module the lift must have (the callbacks, the hook impls, branch targets).
   - `orig`: the plugin calls its replace hook's original through the trampoline at <module>+<offset>; the generator
-    lifts the function at <function module>+<function offset> a second time without its patched sites
+    lifts the function at <function module>+<function offset> a second time without the patch on its first word
     (fo_<address>) and lists that copy at the trampoline's address in <module>'s function table, so the call reaches
-    the original code and not the hook again.
+    the original code and not the hook again. The per-site patches further in stay, as on the console, where the
+    trampoline branches back into the function as every plugin left it: another plugin's hook inside the replaced
+    function keeps running (#1643).
   - `code`: one word the init writes into a game module's .text that is new code there rather than one of the hook
     shapes above (SageWheel's `adrp x17; add x17, x17, #lo; br x17` far jumps into the plugin). gen.py lifts the
     function holding it a second time with all of the set's code words in place of the module's (fw<set>_<address>,
@@ -121,14 +132,16 @@ def adrp(pc, target, rd):
 class Table:
     """sets: [(name, env, default)]; sites: {module: {offset: [(set index, [word | ('page', reg)], original)]}} (the
     alternatives of a site in file order); page; ordered: the indices of the ordered sets. What the generated C takes
-    from here (for_module, picks_for, spins_for, hooks_for) is in the lift cache's key (recomp/gen.py chunk_key); a new
-    kind of line the Emitter reads must go there too."""
+    from here (for_module, picks_for, spins_for, polls_for, hooks_for) is in the lift cache's key (recomp/gen.py
+    chunk_key). A new kind of line the Emitter reads must go there too."""
 
-    def __init__(self, sets=(), sites=None, page=0, spins=None, hooks=None, ordered=(), plugins=None, entries=None):
+    def __init__(self, sets=(), sites=None, page=0, spins=None, hooks=None, ordered=(), plugins=None, entries=None,
+                 polls=None):
         self.sets = list(sets)
         self.entries = entries or {}   # {module: {offset}}: `entry` lines
         self.sites = sites or {}
         self.page = page
+        self.polls = polls or {}   # compute loop back-edges with a pending request check
         self.spins = spins or {}   # {module: {back-edge offset: head offset}}
         self.hooks = hooks or {}   # {module: {function offset}}; empty: FN_ENTER in every function
         self.ordered = set(ordered)
@@ -195,6 +208,9 @@ class Table:
         """{absolute back-edge address: absolute head address}."""
         return {base + b: base + h for b, h in self.spins.get(name, {}).items()}
 
+    def polls_for(self, name, base):
+        return {base + b: base + h for b, h in self.polls.get(name, {}).items()}
+
     def for_module(self, name, base, bases=None):
         """{absolute address: [(set index, [words])]} with @page resolved; an @call word becomes ('call', absolute
         address), which needs bases ({module: base})."""
@@ -218,6 +234,7 @@ class Table:
 
 def load(path, mods):
     """Table from a patch file; mods is layout() output [(name, base, size)]."""
+    polls = {}
     sets, index, sites, spins, hooks, ordered, plugins, entries, codes = [], {}, {}, {}, {}, set(), {}, {}, {}
     bases = {n: (b, s) for n, b, s in mods}
     for no, raw in enumerate(Path(path).read_text(encoding='utf-8').splitlines(), 1):
@@ -268,13 +285,14 @@ def load(path, mods):
             if alts and alts[0][2] != orig:
                 raise PatchError(f'{where}: {f[2]}+{off:#x} expects {orig:08x}, an earlier line {alts[0][2]:08x}')
             alts.append((index[f[1]], repl, orig))
-        elif f[0] == 'spin' and len(f) >= 4:
+        elif f[0] in ('spin', 'poll') and len(f) >= 4:
             if f[1] not in bases:
                 raise PatchError(f'{where}: module {f[1]} not in the layout')
-            mod, head = spins.setdefault(f[1], {}), int(f[2], 16)
+            gates, other = (spins, polls) if f[0] == 'spin' else (polls, spins)
+            mod, head = gates.setdefault(f[1], {}), int(f[2], 16)
             for b in f[3:]:
                 b = int(b, 16)
-                if b in mod:
+                if b in mod or b in other.get(f[1], {}):
                     raise PatchError(f'{where}: {f[1]}+{b:#x} is a back-edge twice')
                 mod[b] = head
         elif f[0] == 'plugin' and len(f) == 5:
@@ -311,7 +329,7 @@ def load(path, mods):
     nxt = min((b for _, b, _ in mods if b > base), default=None)
     if nxt is not None and page + PAGE > nxt:
         raise PatchError(f'no room for the patch page after main ({page:#x})')
-    table = Table(sets, sites, page, spins, hooks, ordered, plugins, entries)
+    table = Table(sets, sites, page, spins, hooks, ordered, plugins, entries, polls)
     table.bases = {n: b for n, (b, _) in bases.items()}
     table.codes = codes
     return table
@@ -362,10 +380,11 @@ def check(table, mod, name):
             raise PatchError(f'{name}+{off:#x}: code word outside .text')
         if mod.word(a) != want:
             raise PatchError(f'{name}+{off:#x}: module has {mod.word(a):08x}, the code line expects {want:08x}')
-    for b, head in table.spins.get(name, {}).items():
-        a = mod.base + b
-        if not mod.in_text(a) or branch_target(mod.word(a), a) != mod.base + head:
-            raise PatchError(f'{name}+{b:#x}: not a direct branch to the spin wait head {name}+{head:#x}')
+    for label, gates in (('spin wait', table.spins), ('poll', table.polls)):
+        for b, head in gates.get(name, {}).items():
+            a = mod.base + b
+            if not mod.in_text(a) or branch_target(mod.word(a), a) != mod.base + head:
+                raise PatchError(f'{name}+{b:#x}: not a direct branch to the {label} head {name}+{head:#x}')
 
 
 def branch_target(w, a):

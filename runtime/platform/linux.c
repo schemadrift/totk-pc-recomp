@@ -6,6 +6,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <link.h>
 #include <linux/fs.h>
 #include <linux/futex.h>
 #include <linux/userfaultfd.h>
@@ -18,11 +19,15 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/random.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
+#include <sys/time.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <sys/syscall.h>
@@ -81,31 +86,50 @@ extern char **environ;
 // ---- threads
 
 struct PlatThread {
+    int refs;   // creator and worker, released independently on detach/join and worker exit
     pthread_t t;
+    void *alt;
     PlatThreadFn fn;
     void *arg;
     volatile int32_t tid;   // the kernel's id once the thread runs, for plat_thread_set_priority
     char name[16];          // the kernel keeps 15 characters
 };
 
-// A signal stack for the calling thread, so the fault and crash handlers still run when its own stack is exhausted.
-// Never freed: threads that end are few, and a stack freed while a handler might run on it would be worse.
-static void alt_stack(void) {
+static void thread_release(PlatThread *t) {
+    if (__atomic_sub_fetch(&t->refs, 1, __ATOMIC_ACQ_REL) == 0) free(t);
+}
+
+// Leave a caller's existing signal stack alone. Only the stack we install belongs to us.
+enum { ALT_STACK_SIZE = 64 << 10 };   // a signal frame with the AVX-512 state takes several KiB
+static void *alt_stack(void) {
     stack_t cur;
-    if (!sigaltstack(NULL, &cur) && !(cur.ss_flags & SS_DISABLE)) return;
-    size_t size = 64 << 10;   // a signal frame with the AVX-512 state takes several KiB
-    void *p = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (p == MAP_FAILED) return;
-    stack_t ss = {.ss_sp = p, .ss_size = size};
-    sigaltstack(&ss, NULL);
+    if (sigaltstack(NULL, &cur) || !(cur.ss_flags & SS_DISABLE)) return NULL;
+    void *p = mmap(NULL, ALT_STACK_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (p == MAP_FAILED) return NULL;
+    stack_t ss = {.ss_sp = p, .ss_size = ALT_STACK_SIZE};
+    if (!sigaltstack(&ss, NULL)) return p;
+    munmap(p, ALT_STACK_SIZE);
+    return NULL;
+}
+
+static void thread_cleanup(void *arg) {
+    PlatThread *t = arg;
+    // A handler can still run on this thread until sigaltstack disables our stack. If the
+    // callback replaced it, leave the replacement alone.
+    stack_t cur, off = {.ss_flags = SS_DISABLE};
+    if (t->alt && !sigaltstack(NULL, &cur) && cur.ss_sp == t->alt && !sigaltstack(&off, NULL))
+        munmap(t->alt, ALT_STACK_SIZE);
+    thread_release(t);
 }
 
 static void *thread_main(void *p) {
     PlatThread *t = p;
-    alt_stack();
+    t->alt = alt_stack();
+    pthread_cleanup_push(thread_cleanup, t);
     __atomic_store_n(&t->tid, (int32_t)syscall(SYS_gettid), __ATOMIC_RELEASE);
     if (t->name[0]) pthread_setname_np(pthread_self(), t->name);
     t->fn(t->arg);
+    pthread_cleanup_pop(1);
     return NULL;
 }
 
@@ -113,16 +137,42 @@ PlatThread *plat_thread_new(PlatThreadFn fn, void *arg, const char *name) {
     return plat_thread_new_ex(fn, arg, name, 0);
 }
 
+// glibc places each thread's static TLS (that of the program and of the libraries loaded at start) at the top of the
+// stack it is given, and pthread_create fails with EINVAL when the stack cannot hold it. The game's own TLS is over
+// 64 KiB, so a stack size is the room a thread needs to run plus this: the TLS blocks of every loaded object, each with
+// its alignment, rounded up to whole pages. Measured once; dl_iterate_phdr is safe from any thread.
+static int tls_add(struct dl_phdr_info *info, size_t size, void *arg) {
+    (void)size;
+    for (int i = 0; i < info->dlpi_phnum; i++)
+        if (info->dlpi_phdr[i].p_type == PT_TLS)
+            *(size_t *)arg += info->dlpi_phdr[i].p_memsz + info->dlpi_phdr[i].p_align;
+    return 0;
+}
+
+static size_t thread_stack(size_t room) {
+    static size_t tls;   // 0 until measured; every thread that measures it finds the same size
+    size_t n = __atomic_load_n(&tls, __ATOMIC_RELAXED);
+    if (!n) {
+        long page = sysconf(_SC_PAGESIZE);
+        size_t p = page > 0 ? (size_t)page : 4096;
+        dl_iterate_phdr(tls_add, &n);
+        n = (n + p - 1) / p * p + p;   // (one page more: the TLS descriptor and the thread's own bookkeeping)
+        __atomic_store_n(&tls, n, __ATOMIC_RELAXED);
+    }
+    return room + n;
+}
+
 PlatThread *plat_thread_new_ex(PlatThreadFn fn, void *arg, const char *name, size_t stack) {
     PlatThread *t = calloc(1, sizeof *t);
     if (!t) return NULL;
+    t->refs = 2;
     t->fn = fn;
     t->arg = arg;
     if (name) snprintf(t->name, sizeof t->name, "%s", name);
     pthread_attr_t a;
     pthread_attr_init(&a);
     // The stack is mapped lazily, as Windows reserves it: only the pages a thread touches cost memory.
-    pthread_attr_setstacksize(&a, stack ? stack : PLAT_STACK_DEFAULT);
+    pthread_attr_setstacksize(&a, thread_stack(stack ? stack : PLAT_STACK_DEFAULT));
     int e = pthread_create(&t->t, &a, thread_main, t);
     pthread_attr_destroy(&a);
     if (e) { free(t); return NULL; }
@@ -183,6 +233,9 @@ uint64_t plat_thread_cpu_ns(uint32_t tid) {
     }
     return ns;
 }
+
+uint64_t plat_thread_cycles(uint32_t tid) { return plat_thread_cpu_ns(tid); }
+void plat_thread_cycles_forget(uint32_t tid) { (void)tid; }
 
 // ---- thread interruption: a signal handshake in place of Windows' SuspendThread / Get/SetThreadContext.
 // The caller moves the handle from IDLE to REQ and signals the thread. The thread's handler stores where it was and
@@ -375,13 +428,14 @@ void plat_fiber_free(PlatFiber *f) {
 
 int plat_thread_spawn(PlatThreadFn fn, void *arg, const char *name, size_t stack) {
     PlatThread *t = plat_thread_new_ex(fn, arg, name, stack);
-    if (t) plat_thread_detach(t);
-    return t != NULL;
+    if (!t) return 0;
+    plat_thread_detach(t);
+    return 1;
 }
 
 void plat_thread_join(PlatThread *t) {
     pthread_join(t->t, NULL);
-    free(t);
+    thread_release(t);
 }
 
 int plat_thread_join_ns(PlatThread *t, uint64_t ns) {
@@ -390,12 +444,14 @@ int plat_thread_join_ns(PlatThread *t, uint64_t ns) {
     uint64_t end = (uint64_t)at.tv_sec * 1000000000u + (uint64_t)at.tv_nsec + ns;
     at.tv_sec = (time_t)(end / 1000000000u), at.tv_nsec = (long)(end % 1000000000u);
     if (pthread_timedjoin_np(t->t, NULL, &at)) return 0;
-    free(t);
+    thread_release(t);
     return 1;
 }
 
-// The thread keeps using t->fn and t->arg, so the struct stays allocated (a few bytes per detached thread).
-void plat_thread_detach(PlatThread *t) { pthread_detach(t->t); }
+void plat_thread_detach(PlatThread *t) {
+    pthread_detach(t->t);
+    thread_release(t);
+}
 
 uint64_t plat_thread_affinity(PlatThread *t, uint64_t mask) {
     pthread_t th = t ? t->t : pthread_self();
@@ -484,6 +540,11 @@ uint64_t plat_counter_hz(void) { return 1000000000u; }
 void plat_timer_1ms(void) { prctl(PR_SET_TIMERSLACK, 1000ul, 0, 0, 0); }
 
 int plat_power_full(void) { return -1; }
+
+int plat_process_tune(char *why, size_t n) {
+    (void)why, (void)n;
+    return -1;
+}
 
 int plat_perf_core_setup(char *why, size_t n) {
     snprintf(why, n, "not done on Linux");
@@ -704,6 +765,26 @@ uint8_t *plat_file_read(const char *path, uint64_t *size) {
     return buf;
 }
 
+PlatProfileLock *plat_profile_lock(const char *dir, int *busy) {
+    *busy = 0;
+    if (!dir || !*dir) return NULL;
+    char path[PATH_MAX];
+    int n = snprintf(path, sizeof path, "%s/.totk.lock", dir);
+    if (n < 0 || n >= (int)sizeof path) return NULL;
+    plat_file_mkdir_p(dir);
+    int fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    if (fd < 0) return NULL;
+    int result;
+    do result = flock(fd, LOCK_EX | LOCK_NB);
+    while (result < 0 && errno == EINTR);
+    if (result < 0) {
+        *busy = errno == EWOULDBLOCK || errno == EAGAIN;
+        close(fd);
+        return NULL;
+    }
+    return (PlatProfileLock *)(intptr_t)(fd + 1);
+}
+
 int plat_file_write(const char *path, const void *data, size_t n) {
     int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
     if (fd < 0) return 0;
@@ -725,14 +806,19 @@ int plat_append_write(PlatAppend *f, const void *data, size_t n) {
     return k == (ssize_t)n;
 }
 
-// Flushes the directory holding path, so a rename into it survives a crash.
-static void sync_dir_of(const char *path) {
-    char dir[PATH_MAX];
-    if (snprintf(dir, sizeof dir, "%s", path) >= (int)sizeof dir) return;
+static int parent_path(const char *path, char dir[PATH_MAX]) {
+    if (snprintf(dir, PATH_MAX, "%s", path) >= PATH_MAX) return 0;
     char *slash = strrchr(dir, '/');
     if (slash == dir) slash[1] = 0;
     else if (slash) *slash = 0;
     else strcpy(dir, ".");
+    return 1;
+}
+
+// Flushes the directory holding path, so a rename into it survives a crash.
+static void sync_dir_of(const char *path) {
+    char dir[PATH_MAX];
+    if (!parent_path(path, dir)) return;
     int fd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (fd >= 0) {
         fsync(fd);
@@ -751,11 +837,36 @@ int plat_file_write_atomic(const char *path, const void *data, size_t n) {
     // player made read-only stays as it is on both.
     if (access(path, W_OK) && errno != ENOENT) return 0;
     char tmp[PATH_MAX + 48];
-    int len = snprintf(tmp, sizeof tmp, "%s.%u.%u.tmp", path, plat_process_id(), plat_thread_id());
+    // A previous run in the same PID namespace may have left its old staging name behind.
+    uint32_t nonce = 0;
+    plat_random(&nonce, sizeof nonce);
+    int len = snprintf(tmp, sizeof tmp, "%s.%u.%u.%08x.tmp", path, plat_process_id(), plat_thread_id(), nonce);
     if (len < 0 || len >= (int)sizeof tmp) return 0;
-    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
-    if (fd < 0) return 0;
-    int ok = write_all(fd, data, n) && fsync(fd) == 0;
+    // Steam can stop the game during a large pipeline cache write. Keep the file unnamed until
+    // the flush finishes so the kernel drops it if the writer exits (#1951).
+    char dir[PATH_MAX];
+    if (!parent_path(path, dir)) return 0;
+    int fd = open(dir, O_WRONLY | O_TMPFILE | O_CLOEXEC, 0644);
+    if (fd >= 0) {
+        if (!write_all(fd, data, n) || fsync(fd)) {
+            close(fd);
+            return 0;
+        }
+        char source[64];
+        snprintf(source, sizeof source, "/proc/self/fd/%d", fd);
+        if (linkat(AT_FDCWD, source, AT_FDCWD, tmp, AT_SYMLINK_FOLLOW)) {
+            int err = errno;
+            close(fd);
+            if (err == EEXIST) return 0;
+            fd = -1;
+        }
+    }
+    int ok = 1;
+    if (fd < 0) {   // filesystems without O_TMPFILE or sandboxes without /proc/self/fd
+        fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
+        if (fd < 0) return 0;
+        ok = write_all(fd, data, n) && fsync(fd) == 0;
+    }
     ok = close(fd) == 0 && ok;
     if (ok && !rename(tmp, path)) {
         sync_dir_of(path);
@@ -782,6 +893,11 @@ int plat_file_truncate(const char *path, uint64_t size) { return truncate(path, 
 int64_t plat_file_size(const char *path) {
     struct stat st;
     return stat(path, &st) ? -1 : (int64_t)st.st_size;
+}
+
+int64_t plat_file_mtime(const char *path) {
+    struct stat st;
+    return stat(path, &st) ? -1 : (int64_t)st.st_mtime;
 }
 
 // The owner's write permission stands for Windows' read-only attribute.
@@ -906,9 +1022,13 @@ int plat_mem_state(uint64_t addr, uint64_t limit, uint64_t *end) {
     return v == PS_FREE ? PLAT_MEM_FREE : v == PS_RESERVED ? PLAT_MEM_RESERVED : v - PS_NONE;
 }
 
-uint64_t plat_mem_written(uint64_t addr, uint64_t n, uint64_t *pages, uint64_t max, int reset) {
+uint64_t plat_mem_written(uint64_t addr, uint64_t n, uint64_t *pages, uint64_t max, int reset, int *complete) {
+    if (complete) *complete = 1;
     if (!max || !n) return 0;
-    if (ww_fd < 0) return UINT64_MAX;
+    if (ww_fd < 0) {
+        if (complete) *complete = 0;
+        return UINT64_MAX;
+    }
     struct page_region r[256];
     uint64_t got = 0;
     for (uint64_t at = addr, end = addr + n; at < end && got < max;) {
@@ -924,7 +1044,10 @@ uint64_t plat_mem_written(uint64_t addr, uint64_t n, uint64_t *pages, uint64_t m
                                   .category_anyof_mask = PAGE_IS_PRESENT | PAGE_IS_SWAPPED,
                                   .return_mask = PAGE_IS_WRITTEN};
         long k = ioctl(pm_fd, PAGEMAP_SCAN, &arg);
-        if (k < 0) return UINT64_MAX;
+        if (k < 0) {   // earlier chunks already reset their pages' bits: hand those pages back, do not lose them
+            if (complete) *complete = 0;
+            return got ? got : UINT64_MAX;
+        }
         for (long i = 0; i < k; i++)
             for (uint64_t p = r[i].start; p < r[i].end && got < max; p += PG) pages[got++] = p;
         if (arg.walk_end <= at) break;
@@ -948,9 +1071,12 @@ static void fault_handler(int sig, siginfo_t *si, void *uc) {
     Dl_info at, self;
     if (crash_fn) {
         int found = dladdr((void *)rip, &at) && at.dli_fname;
-        PlatCrash c = {sig == SIGSEGV ? "access violation" : sig == SIGBUS ? "bus error"
-                       : sig == SIGILL ? "illegal instruction" : "arithmetic exception",
-                       (uint32_t)sig, rip, found ? rip - (uintptr_t)at.dli_fbase : rip, -1, 0};
+        PlatCrash c = {.what = sig == SIGSEGV ? "access violation" : sig == SIGBUS ? "bus error"
+                               : sig == SIGILL ? "illegal instruction" : "arithmetic exception",
+                       .code = (uint32_t)sig,
+                       .rip = rip,
+                       .offset = found ? rip - (uintptr_t)at.dli_fbase : rip,
+                       .access = -1};
         if (!found) {
             c.module = "";
         } else if (!dladdr((void *)plat_crash_hook, &self) || at.dli_fbase != self.dli_fbase) {
@@ -993,6 +1119,11 @@ void plat_crash_hook(void (*fn)(const PlatCrash *c)) {
     fault_install();
 }
 
+uintptr_t plat_code_start(uintptr_t pc) {
+    (void)pc;   // dladdr knows exported symbols only, which would name the wrong function
+    return 0;
+}
+
 void plat_reexec(void) {
     static char args[16384];
     char *argv[256];
@@ -1022,8 +1153,9 @@ int plat_screen_size(int *w, int *h) {
 }
 
 int plat_mem_readable(uint64_t addr, uint64_t n) {
-    uint8_t b;
     uint64_t end = addr + (n ? n : 1);
+    if (end < addr) return 0;   // a range past the top of the address space (a -1 pointer)
+    uint8_t b;
     for (uint64_t a = addr; a < end; a = (a | 4095) + 1)
         if (!plat_mem_read(a, &b, 1)) return 0;
     return 1;
@@ -1544,12 +1676,19 @@ int plat_run_self(const char *env_name, const char *env_value, char *out, size_t
     if (!argc || !plat_exe_path(exe, sizeof exe)) return -1;
     int p[2];
     if (pipe2(p, O_CLOEXEC)) return -1;
+    // Only the parent's read end is nonblocking: changing the child's writer would make large writes fail.
+    int flags = fcntl(p[0], F_GETFL);
+    if (flags < 0 || fcntl(p[0], F_SETFL, flags | O_NONBLOCK)) {
+        close(p[0]), close(p[1]);
+        return -1;
+    }
     posix_spawn_file_actions_t fa;
     posix_spawn_file_actions_init(&fa);
     posix_spawn_file_actions_adddup2(&fa, p[1], 1);
     posix_spawn_file_actions_adddup2(&fa, p[1], 2);
     setenv(env_name, env_value, 1);
     pid_t pid;
+    uint64_t deadline = timeout_ms ? plat_now_ns() + (uint64_t)timeout_ms * 1000000u : 0;
     int e = posix_spawn(&pid, exe, &fa, NULL, argv, environ);
     unsetenv(env_name);
     posix_spawn_file_actions_destroy(&fa);
@@ -1558,26 +1697,83 @@ int plat_run_self(const char *env_name, const char *env_value, char *out, size_t
         close(p[0]);
         return -1;
     }
-    size_t len = 0;
-    char sink[512];
-    ssize_t k;
-    while (len + 1 < cap && (k = read(p[0], out + len, cap - 1 - len)) != 0)
-        if (k > 0) len += (size_t)k;
-        else if (errno != EINTR) break;
-    if (cap) out[len] = 0;
-    while ((k = read(p[0], sink, sizeof sink)) > 0 || (k < 0 && errno == EINTR)) {}
-    close(p[0]);
-    int status = 0;
-    uint64_t end = plat_now_ns() + (uint64_t)timeout_ms * 1000000u;
-    while (waitpid(pid, &status, timeout_ms ? WNOHANG : 0) == 0) {
-        if (plat_now_ns() >= end) {
-            kill(pid, SIGKILL);
-            waitpid(pid, &status, 0);
+    size_t len = 0, drain = 0;
+    char sink[4096];
+    int status = 0, done = 0, failed = 0, pipe_open = 1;
+    for (;;) {
+        uint64_t now = plat_now_ns();
+        if (!done) {
+            pid_t waited = waitpid(pid, &status, WNOHANG);
+            if (waited < 0) {
+                if (errno == EINTR) continue;
+                failed = 1;
+                // An error does not prove that this pid still names our child; do not signal it.
+                done = 1;
+                break;
+            }
+            if (waited == pid) {
+                done = 1;
+                // A descendant may keep the pipe open or continue writing. Capture only the bytes buffered when
+                // the direct child exited, rather than waiting for that descendant's EOF, even with no timeout.
+                int available = 0;
+                if (ioctl(p[0], FIONREAD, &available) || available < 0) {
+                    failed = 1;
+                    break;
+                }
+                drain = (size_t)available;
+            }
+        }
+        if (deadline && now >= deadline) {
+            if (!done) {
+                kill(pid, SIGKILL);
+                pid_t waited;
+                do waited = waitpid(pid, &status, 0);
+                while (waited < 0 && errno == EINTR);
+                if (waited != pid) failed = 1;
+                done = 1;
+            }
             break;
         }
-        plat_sleep_ms(10);
+        if (done && !drain) break;
+        size_t room = cap && len < cap - 1 ? cap - 1 - len : 0;
+        size_t want = room && room < sizeof sink ? room : sizeof sink;
+        if (done && want > drain) want = drain;
+        ssize_t got = pipe_open ? read(p[0], room ? out + len : sink, want) : 0;
+        if (got > 0) {
+            if (room) len += (size_t)got;
+            if (done) drain -= (size_t)got;
+            continue;   // the process and deadline are checked even while discarding a continuous output stream
+        }
+        if (got < 0 && errno == EINTR) continue;
+        if (got < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
+            failed = 1;
+            break;
+        }
+        if (done) break;
+        if (!got) pipe_open = 0;
+        now = plat_now_ns();
+        if (deadline && now >= deadline) continue;
+        int wait_ms = 10;
+        if (deadline) {
+            uint64_t left_ms = (deadline - now + 999999u) / 1000000u;
+            if (left_ms < (uint64_t)wait_ms) wait_ms = (int)left_ms;
+        }
+        struct pollfd ready = {.fd = p[0], .events = POLLIN};
+        if (poll(pipe_open ? &ready : NULL, pipe_open ? 1 : 0, wait_ms) < 0 && errno != EINTR) {
+            failed = 1;
+            break;
+        }
     }
-    return WIFEXITED(status) ? WEXITSTATUS(status) : 128 + (WIFSIGNALED(status) ? WTERMSIG(status) : 0);
+    if (!done) {
+        kill(pid, SIGKILL);
+        pid_t waited;
+        do waited = waitpid(pid, &status, 0);
+        while (waited < 0 && errno == EINTR);
+        if (waited != pid) failed = 1;
+    }
+    if (cap) out[len] = 0;
+    close(p[0]);
+    return failed ? -1 : WIFEXITED(status) ? WEXITSTATUS(status) : 128 + (WIFSIGNALED(status) ? WTERMSIG(status) : 0);
 }
 
 int plat_random(void *out, size_t n) {
@@ -1616,10 +1812,46 @@ int plat_open_folder(const char *path) {
     return 1;
 }
 
+int plat_open_url(const char *url) {
+    if (!url || strncmp(url, "https://", 8) != 0) return 0;
+    posix_spawnattr_t a;
+    posix_spawnattr_init(&a);
+    posix_spawnattr_setflags(&a, POSIX_SPAWN_SETSID);
+    char *argv[] = {"xdg-open", (char *)url, NULL};
+    pid_t pid;
+    int e = posix_spawnp(&pid, "xdg-open", NULL, &a, argv, environ);
+    posix_spawnattr_destroy(&a);
+    if (e) return 0;
+    plat_thread_spawn(reap_main, (void *)(intptr_t)pid, "reap", 64 << 10);
+    return 1;
+}
+
 // ---- dynamic libraries
 
 void *plat_lib_open(const char *name) { return dlopen(name, RTLD_NOW | RTLD_LOCAL); }
 void *plat_lib_sym(void *lib, const char *name) { return lib ? dlsym(lib, name) : NULL; }
+
+// Queues MADV_WILLNEED for the executable's mapped segments on a background thread (mkw-recomp 36d84c4, MIT).
+static int read_ahead_object(struct dl_phdr_info *o, size_t size, void *arg) {
+    (void)size;
+    uintptr_t code = (uintptr_t)arg, page = (uintptr_t)sysconf(_SC_PAGESIZE);
+    int ours = 0;
+    for (int i = 0; i < o->dlpi_phnum; i++) {
+        const ElfW(Phdr) *p = &o->dlpi_phdr[i];
+        ours |= p->p_type == PT_LOAD && code - (o->dlpi_addr + p->p_vaddr) < p->p_memsz;
+    }
+    for (int i = 0; ours && i < o->dlpi_phnum; i++) {
+        const ElfW(Phdr) *p = &o->dlpi_phdr[i];
+        if (p->p_type != PT_LOAD || !p->p_filesz) continue;
+        uintptr_t a = (o->dlpi_addr + p->p_vaddr) & ~(page - 1), b = o->dlpi_addr + p->p_vaddr + p->p_filesz;
+        madvise((void *)a, b - a, MADV_WILLNEED);
+    }
+    return ours;
+}
+static void code_read_ahead_main(void *arg) { dl_iterate_phdr(read_ahead_object, arg); }
+void plat_code_read_ahead(void) {
+    plat_thread_spawn(code_read_ahead_main, (void *)(uintptr_t)&plat_code_read_ahead, "read ahead", 0);
+}
 
 void plat_lib_error(char *out, size_t cap) {
     const char *e = dlerror();
@@ -1953,6 +2185,95 @@ void plat_ipc_close(PlatIpc *p) {
     free(p);
 }
 
+// ---- local TCP (platform.h): the listener bound to 127.0.0.1
+struct PlatTcp { int fd; };
+
+static PlatTcp *tcp_wrap(int fd) {
+    PlatTcp *t = fd < 0 ? NULL : malloc(sizeof *t);
+    if (!t) {
+        if (fd >= 0) close(fd);
+        return NULL;
+    }
+    t->fd = fd;
+    return t;
+}
+
+PlatTcp *plat_tcp_listen_local(uint16_t port) {
+    int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) return NULL;
+    struct sockaddr_in a = {0};
+    a.sin_family = AF_INET;
+    a.sin_port = htons(port);
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (bind(fd, (struct sockaddr *)&a, sizeof a) || listen(fd, 4)) {
+        close(fd);
+        return NULL;
+    }
+    return tcp_wrap(fd);
+}
+
+PlatTcp *plat_tcp_accept(PlatTcp *l) {
+    struct pollfd pf = {.fd = l->fd, .events = POLLIN};
+    if (poll(&pf, 1, 0) != 1) return NULL;
+    int fd = accept4(l->fd, NULL, NULL, SOCK_CLOEXEC);
+    if (fd < 0) return NULL;
+    struct timeval tv = {1, 0};   // plat_tcp_send gives up on a peer that stopped reading
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+    return tcp_wrap(fd);
+}
+
+PlatTcp *plat_tcp_connect_local(uint16_t port) {
+    int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) return NULL;
+    struct sockaddr_in a = {0};
+    a.sin_family = AF_INET;
+    a.sin_port = htons(port);
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (connect(fd, (struct sockaddr *)&a, sizeof a)) {
+        close(fd);
+        return NULL;
+    }
+    return tcp_wrap(fd);
+}
+
+int plat_tcp_wait(PlatTcp *const *s, int n, int *ready, uint32_t ms) {
+    struct pollfd pf[16];
+    int idx[16], k = 0;
+    for (int i = 0; i < n && k < 16; i++)
+        if (s[i]) pf[k] = (struct pollfd){.fd = s[i]->fd, .events = POLLIN}, idx[k++] = i;
+    for (int i = 0; i < n; i++) ready[i] = 0;
+    int r = poll(pf, (nfds_t)k, (int)ms);
+    if (r < 0) return errno == EINTR ? 0 : -1;
+    for (int j = 0; j < k; j++) ready[idx[j]] = (pf[j].revents & (POLLIN | POLLHUP | POLLERR)) != 0;
+    return r;
+}
+
+int plat_tcp_recv(PlatTcp *s, void *buf, size_t n) {
+    ssize_t got;
+    do got = recv(s->fd, buf, n, 0);
+    while (got < 0 && errno == EINTR);
+    return got > 0 ? (int)got : -1;   // 0 bytes: the peer closed the connection
+}
+
+int plat_tcp_send(PlatTcp *s, const void *buf, size_t n) {
+    const uint8_t *at = buf;
+    while (n) {
+        ssize_t put = send(s->fd, at, n, MSG_NOSIGNAL);
+        if (put <= 0) {
+            if (put < 0 && errno == EINTR) continue;
+            return 0;
+        }
+        at += put, n -= (size_t)put;
+    }
+    return 1;
+}
+
+void plat_tcp_close(PlatTcp *s) {
+    if (!s) return;
+    close(s->fd);
+    free(s);
+}
+
 
 // ---- restart
 // TOTK_RESTART_WAIT names the process that called plat_restart, as its id and start time (field 22 of /proc/<pid>/stat,
@@ -2021,11 +2342,28 @@ int plat_restart(void) {
     return e == 0;
 }
 
-int plat_spawn(const char *const *argv, const char *cwd) {
+// Reserve a reaper before creating a detached child: a thread-creation failure then leaves no unowned child.
+// argv and cwd are borrowed only until done is signalled. The two references keep the condition's lock alive until
+// both threads have finished unlocking it, even if the caller returns while the worker enters waitpid.
+typedef struct {
+    PlatMutex lock;
+    PlatCond changed;
+    const char *const *argv;
+    const char *cwd;
+    unsigned refs;
+    int done, ok;
+} SpawnRequest;
+
+static void spawn_request_release(SpawnRequest *request) {
+    if (__atomic_fetch_sub(&request->refs, 1u, __ATOMIC_ACQ_REL) == 1) free(request);
+}
+
+static void *spawn_reap_main(void *arg) {
+    SpawnRequest *request = arg;
     posix_spawn_file_actions_t fa;
     posix_spawn_file_actions_init(&fa);
     spawn_close_from(&fa, 3);
-    posix_spawn_file_actions_addchdir_np(&fa, cwd);
+    posix_spawn_file_actions_addchdir_np(&fa, request->cwd);
     posix_spawnattr_t at;
     posix_spawnattr_init(&at);
     sigset_t none, all;
@@ -2035,10 +2373,49 @@ int plat_spawn(const char *const *argv, const char *cwd) {
     posix_spawnattr_setsigdefault(&at, &all);
     posix_spawnattr_setflags(&at, POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETSID);
     pid_t pid;
-    int e = posix_spawn(&pid, argv[0], &fa, &at, (char *const *)argv, environ);
+    int e = posix_spawn(&pid, request->argv[0], &fa, &at, (char *const *)request->argv, environ);
     posix_spawnattr_destroy(&at);
     posix_spawn_file_actions_destroy(&fa);
-    return e == 0;
+    plat_mutex_lock(&request->lock);
+    request->ok = e == 0;
+    request->done = 1;
+    plat_cond_signal(&request->changed);
+    plat_mutex_unlock(&request->lock);
+    spawn_request_release(request);   // argv, cwd and the request are never used after the launch is reported
+    if (!e) {
+        pid_t waited;
+        do waited = waitpid(pid, NULL, 0);
+        while (waited < 0 && errno == EINTR);
+    }
+    return NULL;
+}
+
+int plat_spawn(const char *const *argv, const char *cwd) {
+    SpawnRequest *request = calloc(1, sizeof *request);
+    if (!request) return 0;
+    request->argv = argv;
+    request->cwd = cwd;
+    request->refs = 2;
+    // This OS-only worker needs no crash signal stack or PlatThread handle.
+    pthread_attr_t attributes;
+    int error = pthread_attr_init(&attributes);
+    if (error) { free(request); return 0; }
+    error = pthread_attr_setstacksize(&attributes, thread_stack(64 << 10));   // (the room it needs, plus the TLS)
+    if (!error) error = pthread_attr_setdetachstate(&attributes, PTHREAD_CREATE_DETACHED);
+    plat_mutex_lock(&request->lock);
+    pthread_t worker;
+    if (!error) error = pthread_create(&worker, &attributes, spawn_reap_main, request);
+    pthread_attr_destroy(&attributes);
+    if (error) {
+        plat_mutex_unlock(&request->lock);
+        free(request);   // no worker and no child were created
+        return 0;
+    }
+    while (!request->done) plat_cond_wait(&request->changed, &request->lock);
+    int ok = request->ok;
+    plat_mutex_unlock(&request->lock);
+    spawn_request_release(request);
+    return ok;   // the worker waits for the child independently of the caller
 }
 
 int plat_restart_wait(uint32_t timeout_ms) {
